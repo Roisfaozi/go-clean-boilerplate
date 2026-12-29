@@ -37,6 +37,9 @@ on:
       - ".github/workflows/cd-staging.yml"
       - ".github/workflows/cd-production.yml"
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     name: Lint & Analysis
@@ -57,8 +60,9 @@ jobs:
       - name: Run Linter
         uses: golangci/golangci-lint-action@v9.2.0
         with:
-          version: latest
-          args: --timeout=5m --fix
+          # Pinned to a deterministic Go 1.26-built release; never mutate files in CI.
+          version: v2.12.2
+          args: --timeout=5m
 
   test-unit:
     name: Unit Tests
@@ -83,7 +87,7 @@ jobs:
         run: make test-coverage
 
       - name: Run race detector
-        run: go test -race -count=1 ./pkg/... ./internal/config/... ./internal/middleware/... ./internal/router/... ./internal/worker/... ./internal/delivery/...
+        run: go test -race -count=1 -timeout=15m ./pkg/... ./internal/config/... ./internal/middleware/... ./internal/router/... ./internal/worker/... ./internal/delivery/... ./internal/modules/...
 
       - name: Upload Unit Coverage
         uses: actions/upload-artifact@v7

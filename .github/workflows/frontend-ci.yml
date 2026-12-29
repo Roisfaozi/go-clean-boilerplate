@@ -24,6 +24,9 @@ on:
       - ".github/workflows/frontend-ci.yml"
       - ".github/workflows/frontend-cd.yml"
 
+permissions:
+  contents: read
+
 jobs:
   quality:
     name: Frontend Quality
