@@ -2,9 +2,13 @@ name: Backend CD Production
 
 on:
   workflow_run:
-    workflows: ["CI (Integration & Quality)"]
+    workflows: ["Backend CI (Integration & Quality)"]
     types:
       - completed
+    # `branches:` is omitted because `workflow_run` has no `tags:` filter and must
+    # also receive `v*` release tag pushes; branch/tag eligibility is enforced below.
+
+permissions: {}
 
 env:
   REGISTRY: ghcr.io
@@ -14,22 +18,62 @@ jobs:
   build-push-production:
     name: Build & Push Production
     runs-on: ubuntu-latest
+    # Actual repository production branch is `master`; `main` is kept as a transitional alias.
+    # Restrict image publication to trusted push events from this repository only.
     if: >
       github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
       (
+        github.event.workflow_run.head_branch == 'master' ||
         github.event.workflow_run.head_branch == 'main' ||
         startsWith(github.event.workflow_run.head_branch, 'v')
       )
     permissions:
       contents: read
       packages: write
+    outputs:
+      image_repo: ${{ steps.image.outputs.repo }}
+      image_tag: ${{ steps.image.outputs.tag }}
+      image_digest: ${{ steps.image.outputs.digest }}
+      image_ref: ${{ steps.image.outputs.ref }}
+      is_prod_branch: ${{ steps.ref_check.outputs.is_prod_branch }}
+      is_release_tag: ${{ steps.ref_check.outputs.is_release_tag }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
 
+      - name: Verify trusted production branch or release tag
+        id: ref_check
+        env:
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          IS_PROD_BRANCH=false
+          IS_RELEASE_TAG=false
+          SHOULD_PUBLISH=false
+
+          if [ "${HEAD_BRANCH}" = "master" ] || [ "${HEAD_BRANCH}" = "main" ]; then
+            IS_PROD_BRANCH=true
+            SHOULD_PUBLISH=true
+          elif git ls-remote --tags origin "refs/tags/${HEAD_BRANCH}" "refs/tags/${HEAD_BRANCH}^{}" | awk -v sha="${HEAD_SHA}" '$1 == sha { found = 1 } END { exit !found }'; then
+            IS_RELEASE_TAG=true
+            SHOULD_PUBLISH=true
+          else
+            echo "Skipping non-release ref '${HEAD_BRANCH}' (${HEAD_SHA})."
+          fi
+
+          {
+            echo "is_prod_branch=${IS_PROD_BRANCH}"
+            echo "is_release_tag=${IS_RELEASE_TAG}"
+            echo "should_publish=${SHOULD_PUBLISH}"
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Log in to the Container registry
+        if: steps.ref_check.outputs.should_publish == 'true'
         uses: docker/login-action@v4.2.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -38,15 +82,18 @@ jobs:
 
       - name: Extract metadata
         id: meta
+        if: steps.ref_check.outputs.should_publish == 'true'
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=latest,enable=${{ github.event.workflow_run.head_branch == 'main' }}
-            type=semver,pattern={{version}},value=${{ github.event.workflow_run.head_branch }}
-            type=sha,format=long
+            type=raw,value=latest,enable=${{ steps.ref_check.outputs.is_prod_branch == 'true' }}
+            type=semver,pattern={{version}},value=${{ github.event.workflow_run.head_branch }},enable=${{ steps.ref_check.outputs.is_release_tag == 'true' }}
+            type=raw,value=sha-${{ github.event.workflow_run.head_sha }}
 
       - name: Build and push Docker image
+        id: build-push
+        if: steps.ref_check.outputs.should_publish == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -55,30 +102,68 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
+      - name: Resolve immutable image reference
+        id: image
+        if: steps.ref_check.outputs.should_publish == 'true'
+        env:
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          IMAGE_DIGEST: ${{ steps.build-push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ -z "${IMAGE_DIGEST}" ]; then
+            echo "Build did not produce an image digest" >&2
+            exit 1
+          fi
+          IMAGE_REPO="$(printf '%s/%s' "${REGISTRY}" "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_TAG="sha-${HEAD_SHA}"
+          {
+            echo "repo=${IMAGE_REPO}"
+            echo "tag=${IMAGE_TAG}"
+            echo "digest=${IMAGE_DIGEST}"
+            echo "ref=${IMAGE_REPO}@${IMAGE_DIGEST}"
+          } >> "${GITHUB_OUTPUT}"
+
   deploy-production:
     name: Deploy to Production Server
     needs: build-push-production
-    if: github.event.workflow_run.head_branch == 'main'
+    if: >
+      needs.build-push-production.outputs.is_prod_branch == 'true' &&
+      needs.build-push-production.outputs.image_ref != ''
     environment: production
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
-      - name: Deploy via SSH
+      - name: Deploy immutable image via SSH
         uses: appleboy/ssh-action@v1.2.5
+        env:
+          APP_IMAGE: ${{ needs.build-push-production.outputs.image_ref }}
+          IMAGE_REF: ${{ needs.build-push-production.outputs.image_ref }}
+          IMAGE_TAG: ${{ needs.build-push-production.outputs.image_tag }}
+          IMAGE_DIGEST: ${{ needs.build-push-production.outputs.image_digest }}
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
         with:
           host: ${{ secrets.PROD_HOST }}
           username: ${{ secrets.PROD_USER }}
           key: ${{ secrets.PROD_KEY }}
+          envs: APP_IMAGE,IMAGE_REF,IMAGE_TAG,IMAGE_DIGEST,DEPLOY_SHA
           script: |
-            echo "🚀 Deploying to Production..."
+            set -euo pipefail
+            if [ -z "${APP_IMAGE:-}" ] || [ -z "${IMAGE_DIGEST:-}" ]; then
+              echo "Missing immutable image reference or digest" >&2
+              exit 1
+            fi
+            echo "Deploying immutable image ${APP_IMAGE} (${IMAGE_TAG}) to Production..."
             cd /app/production
-            git pull origin main
-            docker compose -f docker-compose.prod.yml pull
-            bash deploy/scripts/deploy.sh
+            export APP_IMAGE IMAGE_REF IMAGE_TAG IMAGE_DIGEST DEPLOY_SHA
+            docker pull "${APP_IMAGE}"
+            bash deploy/scripts/deploy.sh "${APP_IMAGE}"
 
   release:
     name: Create GitHub Release
     needs: build-push-production
-    if: startsWith(github.event.workflow_run.head_branch, 'v')
+    if: needs.build-push-production.outputs.is_release_tag == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
