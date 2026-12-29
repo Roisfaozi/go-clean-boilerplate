@@ -10,7 +10,23 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// HTTPCSRFMiddleware validates CSRF tokens on mutating requests when cookie auth is used.
+func isValidatedNonCookieAuth(r *http.Request) bool {
+	authMethod, hasMethod := delivery.GetContextString(r.Context(), delivery.AuthMethodKey)
+	if hasMethod && authMethod == "api_key" {
+		if _, hasAPIKey := delivery.GetContextString(r.Context(), delivery.APIKeyIDKey); hasAPIKey {
+			return true
+		}
+	}
+
+	if source, ok := getValidatedAuthSource(r.Context()); ok && source == authSourceBearer {
+		return true
+	}
+
+	return false
+}
+
+// HTTPCSRFMiddleware validates CSRF tokens on mutating requests unless upstream middleware
+// explicitly authenticated the request via a non-cookie mechanism (validated Bearer JWT or API key).
 func HTTPCSRFMiddleware(log *logrus.Logger) delivery.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -20,7 +36,7 @@ func HTTPCSRFMiddleware(log *logrus.Logger) delivery.Middleware {
 				return
 			}
 
-			if r.Header.Get("Authorization") != "" || r.Header.Get("X-API-Key") != "" {
+			if isValidatedNonCookieAuth(r) {
 				next.ServeHTTP(w, r)
 				return
 			}

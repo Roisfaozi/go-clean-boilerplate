@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/delivery"
 	authUsecase "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/auth/usecase"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/authcontext"
+	"github.com/Roisfaozi/go-clean-boilerplate/pkg/exception"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/response"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/ws"
 	"github.com/sirupsen/logrus"
@@ -18,6 +20,25 @@ const (
 	authSchemeBearer    = "bearer"
 	cookieAccessToken   = "access_token"
 )
+
+type validatedAuthSourceKey struct{}
+
+const (
+	authSourceBearer = "bearer"
+	authSourceCookie = "cookie"
+)
+
+func withValidatedAuthSource(ctx context.Context, source string) context.Context {
+	return context.WithValue(ctx, validatedAuthSourceKey{}, source)
+}
+
+func getValidatedAuthSource(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	source, ok := ctx.Value(validatedAuthSourceKey{}).(string)
+	return source, ok && source != ""
+}
 
 type AuthMiddleware struct {
 	AuthUseCase   authUsecase.AuthUseCase
@@ -33,7 +54,8 @@ func NewAuthMiddleware(authUseCase authUsecase.AuthUseCase, log *logrus.Logger, 
 	}
 }
 
-// HTTPValidateToken verifies Bearer token or cookie on incoming HTTP requests.
+// HTTPValidateToken verifies Bearer token or cookie on incoming HTTP requests
+// using a single request-scoped session validation lookup.
 func (m *AuthMiddleware) HTTPValidateToken() delivery.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -44,17 +66,20 @@ func (m *AuthMiddleware) HTTPValidateToken() delivery.Middleware {
 			}
 
 			token := ""
-			authHeader := r.Header.Get(headerAuthorization)
+			authSource := ""
+			authHeader := strings.TrimSpace(r.Header.Get(headerAuthorization))
 			if authHeader != "" {
-				parts := strings.Split(authHeader, " ")
-				if len(parts) == 2 && strings.ToLower(parts[0]) == authSchemeBearer {
+				parts := strings.Fields(authHeader)
+				if len(parts) == 2 && strings.EqualFold(parts[0], authSchemeBearer) {
 					token = parts[1]
+					authSource = authSourceBearer
 				}
 			}
 
 			if token == "" {
 				if cookie, err := r.Cookie(cookieAccessToken); err == nil && cookie.Value != "" {
 					token = cookie.Value
+					authSource = authSourceCookie
 				}
 			}
 
@@ -63,27 +88,28 @@ func (m *AuthMiddleware) HTTPValidateToken() delivery.Middleware {
 				return
 			}
 
-			claims, err := m.AuthUseCase.ValidateAccessToken(token)
+			claims, err := m.AuthUseCase.ValidateAccessToken(r.Context(), token)
 			if err != nil {
-				if m.Log != nil {
-					m.Log.WithError(err).Warn("Token validation failed")
+				switch {
+				case errors.Is(err, authUsecase.ErrSessionStoreUnavailable), errors.Is(err, context.DeadlineExceeded):
+					if m.Log != nil {
+						m.Log.WithError(err).Warn("Session store unavailable during token validation")
+					}
+					response.WriteError(w, http.StatusServiceUnavailable, err, "service unavailable")
+				case errors.Is(err, authUsecase.ErrAccountSuspended), errors.Is(err, exception.ErrForbidden):
+					if m.Log != nil {
+						m.Log.WithError(err).Warn("Token validation forbidden")
+					}
+					response.WriteError(w, http.StatusForbidden, err, "forbidden")
+				default:
+					if m.Log != nil {
+						m.Log.WithError(err).Warn("Token validation failed")
+					}
+					response.WriteError(w, http.StatusUnauthorized, err, "unauthorized")
 				}
-				response.WriteError(w, http.StatusUnauthorized, err, "unauthorized")
 				return
 			}
-
-			session, err := m.AuthUseCase.Verify(r.Context(), claims.UserID, claims.SessionID)
-			if err != nil {
-				if m.Log != nil {
-					m.Log.WithError(err).Warn("Session verification failed with database/redis error")
-				}
-				response.WriteError(w, http.StatusInternalServerError, errors.New("could not verify session"), "internal server error")
-				return
-			}
-			if session == nil {
-				if m.Log != nil {
-					m.Log.Warn("Session is not valid or has been revoked")
-				}
+			if claims == nil {
 				response.WriteError(w, http.StatusUnauthorized, errors.New("invalid or expired session"), "unauthorized")
 				return
 			}
@@ -97,6 +123,7 @@ func (m *AuthMiddleware) HTTPValidateToken() delivery.Middleware {
 			ctx = delivery.SetContextValue(ctx, delivery.RoleKey, claims.Role)
 			ctx = delivery.SetContextValue(ctx, delivery.UsernameKey, claims.Username)
 			ctx = delivery.SetContextValue(ctx, delivery.AuthMethodKey, "jwt")
+			ctx = withValidatedAuthSource(ctx, authSource)
 
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})

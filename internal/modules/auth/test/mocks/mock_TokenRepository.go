@@ -828,6 +828,56 @@ func (_c *MockTokenRepository_RevokeAllSessions_Call) RunAndReturn(run func(cont
 	return _c
 }
 
+// RotateSession provides a mock function with given fields: ctx, userID, oldSessionID, expectedRefreshHash, newSession
+func (_m *MockTokenRepository) RotateSession(ctx context.Context, userID string, oldSessionID string, expectedRefreshHash string, newSession *model.Auth) error {
+	ret := _m.Called(ctx, userID, oldSessionID, expectedRefreshHash, newSession)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RotateSession")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, string, string, *model.Auth) error); ok {
+		r0 = rf(ctx, userID, oldSessionID, expectedRefreshHash, newSession)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockTokenRepository_RotateSession_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RotateSession'
+type MockTokenRepository_RotateSession_Call struct {
+	*mock.Call
+}
+
+// RotateSession is a helper method to define mock.On call
+//   - ctx context.Context
+//   - userID string
+//   - oldSessionID string
+//   - expectedRefreshHash string
+//   - newSession *model.Auth
+func (_e *MockTokenRepository_Expecter) RotateSession(ctx interface{}, userID interface{}, oldSessionID interface{}, expectedRefreshHash interface{}, newSession interface{}) *MockTokenRepository_RotateSession_Call {
+	return &MockTokenRepository_RotateSession_Call{Call: _e.mock.On("RotateSession", ctx, userID, oldSessionID, expectedRefreshHash, newSession)}
+}
+
+func (_c *MockTokenRepository_RotateSession_Call) Run(run func(ctx context.Context, userID string, oldSessionID string, expectedRefreshHash string, newSession *model.Auth)) *MockTokenRepository_RotateSession_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(string), args[3].(string), args[4].(*model.Auth))
+	})
+	return _c
+}
+
+func (_c *MockTokenRepository_RotateSession_Call) Return(_a0 error) *MockTokenRepository_RotateSession_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockTokenRepository_RotateSession_Call) RunAndReturn(run func(context.Context, string, string, string, *model.Auth) error) *MockTokenRepository_RotateSession_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // Save provides a mock function with given fields: ctx, token
 func (_m *MockTokenRepository) Save(ctx context.Context, token *entity.PasswordResetToken) error {
 	ret := _m.Called(ctx, token)

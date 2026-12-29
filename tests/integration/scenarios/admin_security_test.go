@@ -71,7 +71,7 @@ func TestScenario_AdminSecurity_AccountSuspension(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, sessionsAfterBan, "All sessions should be revoked after ban")
 
-	_, err = authService.ValidateAccessToken(loginResp.AccessToken)
+	_, err = authService.ValidateAccessToken(context.Background(), loginResp.AccessToken)
 	assert.Error(t, err, "Token should be invalid after revocation")
 }
 

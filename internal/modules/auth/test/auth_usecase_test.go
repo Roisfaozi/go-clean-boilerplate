@@ -374,11 +374,10 @@ func TestRefreshToken_Success(t *testing.T) {
 	deps.tokenRepo.On("GetToken", mock.Anything, user.ID, "session-1").Return(session, nil)
 	deps.userRepo.On("FindByID", mock.Anything, user.ID).Return(user, nil)
 	deps.authz.On("GetRolesForUser", mock.Anything, user.ID, "").Return([]string{TestRole}, nil)
-	deps.tokenRepo.On("DeleteToken", mock.Anything, user.ID, "session-1").Return(nil)
-	deps.tokenRepo.On("StoreToken", mock.Anything, mock.AnythingOfType("*model.Auth")).Return(nil)
+	deps.tokenRepo.On("RotateSession", mock.Anything, user.ID, "session-1", hashedOldRefreshToken, mock.AnythingOfType("*model.Auth")).Return(nil)
 
 	deps.taskDistributor.On("DistributeTaskAuditLog", mock.Anything, mock.MatchedBy(func(req auditModel.CreateAuditLogRequest) bool {
-		return req.UserID == user.ID && req.Action == "LOGOUT" && req.Entity == "Auth" && req.EntityID == "session-1"
+		return req.UserID == user.ID && req.Action == "TOKEN_REFRESH" && req.Entity == "Auth"
 	}), mock.Anything).Return(nil)
 
 	tokenResp, newRefreshToken, err := authService.RefreshToken(context.Background(), oldRefreshToken)
@@ -408,11 +407,10 @@ func TestRefreshToken_ConcurrentSameToken_ReusesSingleFlow(t *testing.T) {
 	deps.tokenRepo.On("GetToken", mock.Anything, user.ID, "session-1").Return(session, nil).Maybe()
 	deps.userRepo.On("FindByID", mock.Anything, user.ID).Return(user, nil).Maybe()
 	deps.authz.On("GetRolesForUser", mock.Anything, user.ID, "").Return([]string{TestRole}, nil).Maybe()
-	deps.tokenRepo.On("DeleteToken", mock.Anything, user.ID, "session-1").Return(nil).Maybe()
-	deps.tokenRepo.On("StoreToken", mock.Anything, mock.AnythingOfType("*model.Auth")).Return(nil).Maybe()
+	deps.tokenRepo.On("RotateSession", mock.Anything, user.ID, "session-1", hashedOldRefreshToken, mock.AnythingOfType("*model.Auth")).Return(nil).Maybe()
 
 	deps.taskDistributor.On("DistributeTaskAuditLog", mock.Anything, mock.MatchedBy(func(req auditModel.CreateAuditLogRequest) bool {
-		return req.UserID == user.ID && req.Action == "LOGOUT" && req.Entity == "Auth" && req.EntityID == "session-1"
+		return req.UserID == user.ID && req.Action == "TOKEN_REFRESH" && req.Entity == "Auth"
 	}), mock.Anything).Return(nil).Maybe()
 
 	var wg sync.WaitGroup
@@ -522,7 +520,7 @@ func TestValidateAccessToken_Success(t *testing.T) {
 	session := &model.Auth{ID: "session-1", UserID: user.ID, AccessToken: hashedToken}
 	deps.tokenRepo.On("GetToken", mock.Anything, user.ID, "session-1").Return(session, nil)
 
-	claims, err := authService.ValidateAccessToken(token)
+	claims, err := authService.ValidateAccessToken(context.Background(), token)
 
 	assert.NoError(t, err)
 	assert.NotNil(t, claims)
@@ -539,7 +537,7 @@ func TestValidateAccessToken_Failure_Expired(t *testing.T) {
 	expiredToken, err := jwt.GenerateTestToken("user-id", "session-1", TestRole, TestUsername, "", TestAccessSecret, -1*time.Hour)
 	assert.NoError(t, err)
 
-	claims, err := authService.ValidateAccessToken(expiredToken)
+	claims, err := authService.ValidateAccessToken(context.Background(), expiredToken)
 
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, usecase.ErrInvalidToken))
@@ -555,7 +553,7 @@ func TestValidateAccessToken_Failure_TokenRevoked(t *testing.T) {
 
 	deps.tokenRepo.On("GetToken", mock.Anything, user.ID, "session-1").Return(nil, nil)
 
-	claims, err := authService.ValidateAccessToken(token)
+	claims, err := authService.ValidateAccessToken(context.Background(), token)
 
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, usecase.ErrTokenRevoked))
@@ -573,7 +571,7 @@ func TestValidateAccessToken_Failure_Mismatch(t *testing.T) {
 	session := &model.Auth{ID: "session-1", UserID: user.ID, AccessToken: "different-token"}
 	deps.tokenRepo.On("GetToken", mock.Anything, user.ID, "session-1").Return(session, nil)
 
-	claims, err := authService.ValidateAccessToken(token)
+	claims, err := authService.ValidateAccessToken(context.Background(), token)
 
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, usecase.ErrTokenRevoked))
@@ -1007,7 +1005,7 @@ func TestValidateRefreshToken_Success(t *testing.T) {
 	session := &model.Auth{ID: "session-1", UserID: user.ID, RefreshToken: hashedToken}
 	deps.tokenRepo.On("GetToken", mock.Anything, user.ID, "session-1").Return(session, nil)
 
-	claims, err := authService.ValidateRefreshToken(token)
+	claims, err := authService.ValidateRefreshToken(context.Background(), token)
 
 	assert.NoError(t, err)
 	assert.NotNil(t, claims)
@@ -1022,7 +1020,7 @@ func TestValidateRefreshToken_Failure_Expired(t *testing.T) {
 	token, err := jwt.GenerateTestToken(TestUserID, "session-1", TestRole, TestUsername, "", TestRefreshSecret, -1*time.Hour)
 	assert.NoError(t, err)
 
-	claims, err := authService.ValidateRefreshToken(token)
+	claims, err := authService.ValidateRefreshToken(context.Background(), token)
 
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, usecase.ErrInvalidToken))
@@ -1038,7 +1036,7 @@ func TestValidateRefreshToken_Failure_Revoked(t *testing.T) {
 
 	deps.tokenRepo.On("GetToken", mock.Anything, user.ID, "session-1").Return(nil, nil)
 
-	claims, err := authService.ValidateRefreshToken(token)
+	claims, err := authService.ValidateRefreshToken(context.Background(), token)
 
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, usecase.ErrTokenRevoked))
@@ -1547,19 +1545,14 @@ func TestRefreshToken_SessionCleanupFailure(t *testing.T) {
 	// Mock authz
 	deps.authz.On("GetRolesForUser", mock.Anything, user.ID, "").Return([]string{"role:user"}, nil)
 
-	// Mock RevokeToken internal calls:
-	// 1. taskDistributor.DistributeTaskAuditLog (LOGOUT action)
-	deps.taskDistributor.On("DistributeTaskAuditLog", mock.Anything, mock.MatchedBy(func(req auditModel.CreateAuditLogRequest) bool {
-		return req.Action == "LOGOUT" && req.Entity == "Auth"
-	}), mock.Anything).Return(nil)
-
-	// 2. FORCE ERROR: Old session deletion fails
-	deps.tokenRepo.On("DeleteToken", mock.Anything, user.ID, sessionID).Return(errors.New("redis connection lost"))
+	// Force atomic session rotation failure (Redis down)
+	deps.tokenRepo.On("RotateSession", mock.Anything, user.ID, sessionID, hashedRefreshToken, mock.AnythingOfType("*model.Auth")).
+		Return(usecase.ErrSessionStoreUnavailable)
 
 	tokenResp, newRefreshToken, err := authService.RefreshToken(context.Background(), refreshToken)
 
-	// Revocation failure is a hard error
-	assert.Error(t, err)
+	// Rotation failure is a hard error preserving store-unavailable taxonomy
+	assert.ErrorIs(t, err, usecase.ErrSessionStoreUnavailable)
 	assert.Nil(t, tokenResp)
 	assert.Empty(t, newRefreshToken)
 }
@@ -1604,7 +1597,7 @@ func TestValidateAccessToken_ReplayAttack_SameTokenAfterRefresh(t *testing.T) {
 	deps.tokenRepo.On("GetToken", mock.Anything, user.ID, sessionID).Return(newSession, nil)
 
 	// Attempt to use old token should fail (token mismatch)
-	claims, err := authService.ValidateAccessToken(oldAccessToken)
+	claims, err := authService.ValidateAccessToken(context.Background(), oldAccessToken)
 
 	assert.ErrorIs(t, err, usecase.ErrTokenRevoked)
 	assert.Nil(t, claims)
@@ -1630,7 +1623,7 @@ func TestValidateRefreshToken_ReplayAttack_SameTokenAfterRefresh(t *testing.T) {
 	deps.tokenRepo.On("GetToken", mock.Anything, user.ID, sessionID).Return(newSession, nil)
 
 	// Attempt to use old refresh token should fail
-	claims, err := authService.ValidateRefreshToken(oldRefreshToken)
+	claims, err := authService.ValidateRefreshToken(context.Background(), oldRefreshToken)
 
 	assert.ErrorIs(t, err, usecase.ErrTokenRevoked)
 	assert.Nil(t, claims)
@@ -1724,7 +1717,7 @@ func TestValidateAccessToken_Concurrent_MultipleGoroutines(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			claims, err := authService.ValidateAccessToken(accessToken)
+			claims, err := authService.ValidateAccessToken(context.Background(), accessToken)
 			if err == nil && claims != nil {
 				atomic.AddInt32(&successCount, 1)
 			} else {
