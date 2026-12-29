@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	accessMocks "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/access/test/mocks"
 	auditMocks "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/test/mocks"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/permission/model"
@@ -19,11 +20,10 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/authcontext"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/exception"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/tx"
-	"github.com/glebarez/sqlite"
+	"github.com/jmoiron/sqlx"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
-	"gorm.io/gorm"
 )
 
 type permissionTestDeps struct {
@@ -65,8 +65,11 @@ func TestAssignRoleToUser_Success(t *testing.T) {
 	// Mock RoleRepo
 	deps.RoleRepo.On("FindByName", mock.Anything, roleName).Return(&roleEntity.Role{Name: roleName}, nil)
 
+	deps.Enforcer.On("GetRolesForUser", userID, "global").Return([]string{"viewer"}, nil)
 	deps.Enforcer.On("RemoveFilteredGroupingPolicy", 0, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
 	deps.Enforcer.On("AddGroupingPolicy", mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+	deps.AuditUC.On("LogActivity", mock.Anything, mock.Anything).Return(nil)
+	deps.Enforcer.On("LoadPolicy").Return(nil)
 
 	err := uc.AssignRoleToUser(ctx, userID, roleName, "global")
 
@@ -74,6 +77,7 @@ func TestAssignRoleToUser_Success(t *testing.T) {
 	deps.UserRepo.AssertExpectations(t)
 	deps.RoleRepo.AssertExpectations(t)
 	deps.Enforcer.AssertExpectations(t)
+	deps.AuditUC.AssertExpectations(t)
 }
 
 func TestAssignRoleToUser_UserNotFound(t *testing.T) {
@@ -83,7 +87,7 @@ func TestAssignRoleToUser_UserNotFound(t *testing.T) {
 
 	userID, roleName := "user123", "editor"
 
-	deps.UserRepo.On("FindByID", mock.Anything, userID).Return(nil, gorm.ErrRecordNotFound)
+	deps.UserRepo.On("FindByID", mock.Anything, userID).Return(nil, exception.ErrNotFound)
 
 	err := uc.AssignRoleToUser(ctx, userID, roleName, "global")
 
@@ -119,7 +123,7 @@ func TestAssignRoleToUser_RoleNotFound(t *testing.T) {
 	deps.UserRepo.On("FindByID", mock.Anything, userID).Return(&userEntity.User{ID: userID}, nil)
 
 	// Mock RoleRepo Fail
-	deps.RoleRepo.On("FindByName", mock.Anything, roleName).Return(nil, gorm.ErrRecordNotFound)
+	deps.RoleRepo.On("FindByName", mock.Anything, roleName).Return(nil, exception.ErrNotFound)
 
 	err := uc.AssignRoleToUser(ctx, userID, roleName, "global")
 
@@ -152,6 +156,7 @@ func TestAssignRoleToUser_EnforcerRemoveError(t *testing.T) {
 	deps.UserRepo.On("FindByID", mock.Anything, userID).Return(&userEntity.User{ID: userID}, nil)
 	deps.RoleRepo.On("FindByName", mock.Anything, roleName).Return(&roleEntity.Role{Name: roleName}, nil)
 
+	deps.Enforcer.On("GetRolesForUser", userID, "global").Return([]string{"viewer"}, nil)
 	deps.Enforcer.On("RemoveFilteredGroupingPolicy", 0, mock.Anything, mock.Anything, mock.Anything).Return(false, errors.New("casbin error"))
 
 	err := uc.AssignRoleToUser(ctx, userID, roleName, "global")
@@ -169,6 +174,7 @@ func TestAssignRoleToUser_EnforcerAddError(t *testing.T) {
 	deps.UserRepo.On("FindByID", mock.Anything, userID).Return(&userEntity.User{ID: userID}, nil)
 	deps.RoleRepo.On("FindByName", mock.Anything, roleName).Return(&roleEntity.Role{Name: roleName}, nil)
 
+	deps.Enforcer.On("GetRolesForUser", userID, "global").Return([]string{"viewer"}, nil)
 	deps.Enforcer.On("RemoveFilteredGroupingPolicy", 0, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
 	deps.Enforcer.On("AddGroupingPolicy", mock.Anything, mock.Anything, mock.Anything).Return(false, errors.New("casbin error"))
 
@@ -210,7 +216,7 @@ func TestGrantPermissionToRole_RoleNotFound(t *testing.T) {
 	ctx := authcontext.WithUserID(context.Background(), "admin-user")
 
 	role, path, method := "non_existent_role", "/api/v1/articles", "POST"
-	deps.RoleRepo.On("FindByName", mock.Anything, role).Return(nil, gorm.ErrRecordNotFound)
+	deps.RoleRepo.On("FindByName", mock.Anything, role).Return(nil, exception.ErrNotFound)
 
 	err := uc.GrantPermissionToRole(ctx, role, path, method, "global")
 
@@ -283,7 +289,7 @@ func TestRevokePermissionFromRole_RoleNotFound(t *testing.T) {
 	deps, uc := setupPermissionTest()
 
 	role, path, method := "non_existent_role", "/api/v1/articles", "DELETE"
-	deps.RoleRepo.On("FindByName", mock.Anything, role).Return(nil, gorm.ErrRecordNotFound)
+	deps.RoleRepo.On("FindByName", mock.Anything, role).Return(nil, exception.ErrNotFound)
 
 	err := uc.RevokePermissionFromRole(context.Background(), role, path, method, "global")
 
@@ -437,12 +443,16 @@ func TestDeleteRole_DefersPolicyReloadInsideTransaction(t *testing.T) {
 
 	deps.Enforcer.On("DeleteRole", roleName).Return(true, nil)
 
-	db, err := gorm.Open(sqlite.Open("file::memory:?cache=shared"), &gorm.Config{})
+	sqlDB, mockSQL, err := sqlmock.New()
 	assert.NoError(t, err)
+	defer func() { _ = sqlDB.Close() }()
+	mockSQL.ExpectBegin()
+	mockSQL.ExpectCommit()
 
+	sqlxDB := sqlx.NewDb(sqlDB, "sqlmock")
 	logger := logrus.New()
 	logger.SetOutput(io.Discard)
-	tm := tx.NewTransactionManager(db, logger)
+	tm := tx.NewSQLXTransactionManager(sqlxDB, logger)
 
 	err = tm.WithinTransaction(context.Background(), func(txCtx context.Context) error {
 		return uc.DeleteRole(txCtx, roleName)
@@ -611,7 +621,7 @@ func TestRevokeRoleFromUser_Guardian_EmptyInput(t *testing.T) {
 
 func TestRevokeRoleFromUser_Guardian_UserNotFound(t *testing.T) {
 	deps, uc := setupPermissionTest()
-	deps.UserRepo.On("FindByID", mock.Anything, "u").Return(nil, gorm.ErrRecordNotFound)
+	deps.UserRepo.On("FindByID", mock.Anything, "u").Return(nil, exception.ErrNotFound)
 
 	err := uc.RevokeRoleFromUser(context.Background(), "u", "r", "global")
 	assert.ErrorIs(t, err, exception.ErrNotFound)
@@ -628,7 +638,7 @@ func TestRevokeRoleFromUser_Guardian_UserRepoError(t *testing.T) {
 func TestRevokeRoleFromUser_Guardian_RoleNotFound(t *testing.T) {
 	deps, uc := setupPermissionTest()
 	deps.UserRepo.On("FindByID", mock.Anything, "u").Return(&userEntity.User{ID: "u"}, nil)
-	deps.RoleRepo.On("FindByName", mock.Anything, "r").Return(nil, gorm.ErrRecordNotFound)
+	deps.RoleRepo.On("FindByName", mock.Anything, "r").Return(nil, exception.ErrNotFound)
 
 	err := uc.RevokeRoleFromUser(context.Background(), "u", "r", "global")
 	assert.ErrorIs(t, err, exception.ErrBadRequest)

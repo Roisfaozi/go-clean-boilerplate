@@ -8,21 +8,21 @@ const (
 )
 
 type AuditOutbox struct {
-	ID             string  `gorm:"primaryKey;type:varchar(36)"`
-	OrganizationID *string `gorm:"type:varchar(36)"`
-	UserID         string  `gorm:"type:varchar(36);not null"`
-	Action         string  `gorm:"size:50;not null"`
-	Entity         string  `gorm:"size:50;not null"`
-	EntityID       string  `gorm:"size:100;not null"`
-	OldValues      string  `gorm:"type:json"`
-	NewValues      string  `gorm:"type:json"`
-	IPAddress      string  `gorm:"size:45"`
-	UserAgent      string  `gorm:"size:255"`
-	Status         string  `gorm:"size:20;default:'pending'"`
-	RetryCount     int     `gorm:"default:0"`
-	LastError      string  `gorm:"type:text"`
-	CreatedAt      int64   `gorm:"autoCreateTime:milli"`
-	UpdatedAt      int64   `gorm:"autoCreateTime:milli;autoUpdateTime:milli"`
+	ID             string  `db:"id"`
+	OrganizationID *string `db:"organization_id"`
+	UserID         string  `db:"user_id"`
+	Action         string  `db:"action"`
+	Entity         string  `db:"entity"`
+	EntityID       string  `db:"entity_id"`
+	OldValues      string  `db:"old_values"`
+	NewValues      string  `db:"new_values"`
+	IPAddress      string  `db:"ip_address"`
+	UserAgent      string  `db:"user_agent"`
+	Status         string  `db:"status"`
+	RetryCount     int     `db:"retry_count"`
+	LastError      string  `db:"last_error"`
+	CreatedAt      int64   `db:"created_at"`
+	UpdatedAt      int64   `db:"updated_at"`
 }
 
 func (AuditOutbox) TableName() string {

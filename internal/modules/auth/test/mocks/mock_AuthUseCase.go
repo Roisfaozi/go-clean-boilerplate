@@ -861,9 +861,9 @@ func (_c *MockAuthUseCase_RevokeToken_Call) RunAndReturn(run func(context.Contex
 	return _c
 }
 
-// ValidateAccessToken provides a mock function with given fields: token
-func (_m *MockAuthUseCase) ValidateAccessToken(token string) (*jwt.Claims, error) {
-	ret := _m.Called(token)
+// ValidateAccessToken provides a mock function with given fields: ctx, token
+func (_m *MockAuthUseCase) ValidateAccessToken(ctx context.Context, token string) (*jwt.Claims, error) {
+	ret := _m.Called(ctx, token)
 
 	if len(ret) == 0 {
 		panic("no return value specified for ValidateAccessToken")
@@ -871,19 +871,19 @@ func (_m *MockAuthUseCase) ValidateAccessToken(token string) (*jwt.Claims, error
 
 	var r0 *jwt.Claims
 	var r1 error
-	if rf, ok := ret.Get(0).(func(string) (*jwt.Claims, error)); ok {
-		return rf(token)
+	if rf, ok := ret.Get(0).(func(context.Context, string) (*jwt.Claims, error)); ok {
+		return rf(ctx, token)
 	}
-	if rf, ok := ret.Get(0).(func(string) *jwt.Claims); ok {
-		r0 = rf(token)
+	if rf, ok := ret.Get(0).(func(context.Context, string) *jwt.Claims); ok {
+		r0 = rf(ctx, token)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*jwt.Claims)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(string) error); ok {
-		r1 = rf(token)
+	if rf, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = rf(ctx, token)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -897,14 +897,15 @@ type MockAuthUseCase_ValidateAccessToken_Call struct {
 }
 
 // ValidateAccessToken is a helper method to define mock.On call
+//   - ctx context.Context
 //   - token string
-func (_e *MockAuthUseCase_Expecter) ValidateAccessToken(token interface{}) *MockAuthUseCase_ValidateAccessToken_Call {
-	return &MockAuthUseCase_ValidateAccessToken_Call{Call: _e.mock.On("ValidateAccessToken", token)}
+func (_e *MockAuthUseCase_Expecter) ValidateAccessToken(ctx interface{}, token interface{}) *MockAuthUseCase_ValidateAccessToken_Call {
+	return &MockAuthUseCase_ValidateAccessToken_Call{Call: _e.mock.On("ValidateAccessToken", ctx, token)}
 }
 
-func (_c *MockAuthUseCase_ValidateAccessToken_Call) Run(run func(token string)) *MockAuthUseCase_ValidateAccessToken_Call {
+func (_c *MockAuthUseCase_ValidateAccessToken_Call) Run(run func(ctx context.Context, token string)) *MockAuthUseCase_ValidateAccessToken_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(string))
+		run(args[0].(context.Context), args[1].(string))
 	})
 	return _c
 }
@@ -914,14 +915,14 @@ func (_c *MockAuthUseCase_ValidateAccessToken_Call) Return(_a0 *jwt.Claims, _a1 
 	return _c
 }
 
-func (_c *MockAuthUseCase_ValidateAccessToken_Call) RunAndReturn(run func(string) (*jwt.Claims, error)) *MockAuthUseCase_ValidateAccessToken_Call {
+func (_c *MockAuthUseCase_ValidateAccessToken_Call) RunAndReturn(run func(context.Context, string) (*jwt.Claims, error)) *MockAuthUseCase_ValidateAccessToken_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
-// ValidateRefreshToken provides a mock function with given fields: token
-func (_m *MockAuthUseCase) ValidateRefreshToken(token string) (*jwt.Claims, error) {
-	ret := _m.Called(token)
+// ValidateRefreshToken provides a mock function with given fields: ctx, token
+func (_m *MockAuthUseCase) ValidateRefreshToken(ctx context.Context, token string) (*jwt.Claims, error) {
+	ret := _m.Called(ctx, token)
 
 	if len(ret) == 0 {
 		panic("no return value specified for ValidateRefreshToken")
@@ -929,19 +930,19 @@ func (_m *MockAuthUseCase) ValidateRefreshToken(token string) (*jwt.Claims, erro
 
 	var r0 *jwt.Claims
 	var r1 error
-	if rf, ok := ret.Get(0).(func(string) (*jwt.Claims, error)); ok {
-		return rf(token)
+	if rf, ok := ret.Get(0).(func(context.Context, string) (*jwt.Claims, error)); ok {
+		return rf(ctx, token)
 	}
-	if rf, ok := ret.Get(0).(func(string) *jwt.Claims); ok {
-		r0 = rf(token)
+	if rf, ok := ret.Get(0).(func(context.Context, string) *jwt.Claims); ok {
+		r0 = rf(ctx, token)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*jwt.Claims)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(string) error); ok {
-		r1 = rf(token)
+	if rf, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = rf(ctx, token)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -955,14 +956,15 @@ type MockAuthUseCase_ValidateRefreshToken_Call struct {
 }
 
 // ValidateRefreshToken is a helper method to define mock.On call
+//   - ctx context.Context
 //   - token string
-func (_e *MockAuthUseCase_Expecter) ValidateRefreshToken(token interface{}) *MockAuthUseCase_ValidateRefreshToken_Call {
-	return &MockAuthUseCase_ValidateRefreshToken_Call{Call: _e.mock.On("ValidateRefreshToken", token)}
+func (_e *MockAuthUseCase_Expecter) ValidateRefreshToken(ctx interface{}, token interface{}) *MockAuthUseCase_ValidateRefreshToken_Call {
+	return &MockAuthUseCase_ValidateRefreshToken_Call{Call: _e.mock.On("ValidateRefreshToken", ctx, token)}
 }
 
-func (_c *MockAuthUseCase_ValidateRefreshToken_Call) Run(run func(token string)) *MockAuthUseCase_ValidateRefreshToken_Call {
+func (_c *MockAuthUseCase_ValidateRefreshToken_Call) Run(run func(ctx context.Context, token string)) *MockAuthUseCase_ValidateRefreshToken_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(string))
+		run(args[0].(context.Context), args[1].(string))
 	})
 	return _c
 }
@@ -972,7 +974,7 @@ func (_c *MockAuthUseCase_ValidateRefreshToken_Call) Return(_a0 *jwt.Claims, _a1
 	return _c
 }
 
-func (_c *MockAuthUseCase_ValidateRefreshToken_Call) RunAndReturn(run func(string) (*jwt.Claims, error)) *MockAuthUseCase_ValidateRefreshToken_Call {
+func (_c *MockAuthUseCase_ValidateRefreshToken_Call) RunAndReturn(run func(context.Context, string) (*jwt.Claims, error)) *MockAuthUseCase_ValidateRefreshToken_Call {
 	_c.Call.Return(run)
 	return _c
 }

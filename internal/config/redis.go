@@ -2,9 +2,11 @@ package config
 
 import (
 	"context"
+	"fmt"
+	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
+	"github.com/Roisfaozi/go-clean-boilerplate/pkg/telemetry"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 )
@@ -15,9 +17,9 @@ type silentLogger struct{}
 
 func (l silentLogger) Printf(ctx context.Context, format string, v ...interface{}) {}
 
-func NewRedisConfig(cfg *AppConfig, log *logrus.Logger) *redis.Client {
+func NewRedisConfig(cfg *AppConfig, log *logrus.Logger) (*redis.Client, error) {
 	// Silence redis internal logger in test mode to avoid handshake warnings
-	if gin.Mode() == gin.TestMode {
+	if cfg.Server.AppEnv == defaultAppEnvTest || cfg.Server.AppEnv == defaultAppEnvTesting || testing.Testing() {
 		redis.SetLogger(silentLogger{})
 	}
 
@@ -33,14 +35,21 @@ func NewRedisConfig(cfg *AppConfig, log *logrus.Logger) *redis.Client {
 		Protocol:        redisRESP2Protocol,
 		DisableIdentity: true,
 	})
-
-	log.Infof("Redis connection established: %s", cfg.Redis.Addr)
+	redisClient.AddHook(telemetry.NewRedisMetricsHook())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := redisClient.Ping(ctx).Err(); err != nil {
-		log.Fatalf("Failed to connect to Redis: %v", err)
+		_ = redisClient.Close()
+		if log != nil {
+			log.Errorf("Failed to connect to Redis: %v", err)
+		}
+		return nil, fmt.Errorf("failed to connect to redis: %w", err)
 	}
 
-	return redisClient
+	if log != nil {
+		log.Infof("Redis connection established: %s", cfg.Redis.Addr)
+	}
+
+	return redisClient, nil
 }

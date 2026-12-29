@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Roisfaozi/go-clean-boilerplate/internal/delivery"
 	mocking "github.com/Roisfaozi/go-clean-boilerplate/internal/mocking"
 	auditModel "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/model"
 	auditMocks "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/test/mocks"
@@ -27,12 +28,10 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/querybuilder"
 	storageMocks "github.com/Roisfaozi/go-clean-boilerplate/pkg/storage/mocks"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/validation"
-	"github.com/gin-gonic/gin"
 	"github.com/go-playground/validator/v10"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
-	"gorm.io/gorm"
 )
 
 type userTestDeps struct {
@@ -76,8 +75,8 @@ func TestUserUseCase_Create_Success(t *testing.T) {
 		Username: "testuser", Email: "test@example.com", Name: "Test User", Password: "password123",
 	}
 
-	deps.Repo.On("FindByUsername", mock.Anything, "testuser").Return(nil, gorm.ErrRecordNotFound)
-	deps.Repo.On("FindByEmail", mock.Anything, "test@example.com").Return(nil, gorm.ErrRecordNotFound)
+	deps.Repo.On("FindByUsername", mock.Anything, "testuser").Return(nil, errors.New("user not found"))
+	deps.Repo.On("FindByEmail", mock.Anything, "test@example.com").Return(nil, errors.New("user not found"))
 
 	// Mock Transaction that executes closure
 	deps.TM.On("WithinTransaction", mock.Anything, mock.AnythingOfType("func(context.Context) error")).Return(func(ctx context.Context, fn func(context.Context) error) error {
@@ -118,7 +117,7 @@ func TestUserUseCase_Create_Conflict(t *testing.T) {
 			Username: "newuser", Email: "existing@example.com", Password: "password123", Name: "Test",
 		}
 
-		deps.Repo.On("FindByUsername", mock.Anything, "newuser").Return(nil, gorm.ErrRecordNotFound)
+		deps.Repo.On("FindByUsername", mock.Anything, "newuser").Return(nil, errors.New("user not found"))
 		deps.Repo.On("FindByEmail", mock.Anything, "existing@example.com").Return(&entity.User{Email: "existing@example.com"}, nil)
 
 		_, err := uc.Create(context.Background(), req)
@@ -132,8 +131,8 @@ func TestUserUseCase_Create_RepoError(t *testing.T) {
 		Username: "user", Email: "test@example.com", Password: "password123", Name: "Test",
 	}
 
-	deps.Repo.On("FindByUsername", mock.Anything, "user").Return(nil, gorm.ErrRecordNotFound)
-	deps.Repo.On("FindByEmail", mock.Anything, "test@example.com").Return(nil, gorm.ErrRecordNotFound)
+	deps.Repo.On("FindByUsername", mock.Anything, "user").Return(nil, errors.New("user not found"))
+	deps.Repo.On("FindByEmail", mock.Anything, "test@example.com").Return(nil, errors.New("user not found"))
 
 	// Mock Transaction that executes closure and returns its error
 	deps.TM.On("WithinTransaction", mock.Anything, mock.AnythingOfType("func(context.Context) error")).Return(func(ctx context.Context, fn func(context.Context) error) error {
@@ -152,8 +151,8 @@ func TestUserUseCase_Create_AuditError(t *testing.T) {
 		Username: "auditfail", Email: "audit@fail.com", Password: "password123", Name: "Audit Fail",
 	}
 
-	deps.Repo.On("FindByUsername", mock.Anything, "auditfail").Return(nil, gorm.ErrRecordNotFound)
-	deps.Repo.On("FindByEmail", mock.Anything, "audit@fail.com").Return(nil, gorm.ErrRecordNotFound)
+	deps.Repo.On("FindByUsername", mock.Anything, "auditfail").Return(nil, errors.New("user not found"))
+	deps.Repo.On("FindByEmail", mock.Anything, "audit@fail.com").Return(nil, errors.New("user not found"))
 
 	// Mock Transaction
 	deps.TM.On("WithinTransaction", mock.Anything, mock.AnythingOfType("func(context.Context) error")).Return(func(ctx context.Context, fn func(context.Context) error) error {
@@ -176,8 +175,8 @@ func TestUserUseCase_Create_EnforcerError(t *testing.T) {
 		Username: "user", Email: "test@example.com", Password: "password123", Name: "Test",
 	}
 
-	deps.Repo.On("FindByUsername", mock.Anything, "user").Return(nil, gorm.ErrRecordNotFound)
-	deps.Repo.On("FindByEmail", mock.Anything, "test@example.com").Return(nil, gorm.ErrRecordNotFound)
+	deps.Repo.On("FindByUsername", mock.Anything, "user").Return(nil, errors.New("user not found"))
+	deps.Repo.On("FindByEmail", mock.Anything, "test@example.com").Return(nil, errors.New("user not found"))
 
 	// Mock Transaction that executes closure
 	deps.TM.On("WithinTransaction", mock.Anything, mock.AnythingOfType("func(context.Context) error")).Return(func(ctx context.Context, fn func(context.Context) error) error {
@@ -324,7 +323,7 @@ func TestUserUseCase_Current(t *testing.T) {
 		deps, uc := setupUserTest()
 		testReq := &model.GetUserRequest{ID: "nonexistent"}
 
-		deps.Repo.On("FindByID", mock.Anything, "nonexistent").Return(nil, gorm.ErrRecordNotFound)
+		deps.Repo.On("FindByID", mock.Anything, "nonexistent").Return(nil, errors.New("user not found"))
 
 		result, err := uc.Current(context.Background(), testReq)
 
@@ -374,7 +373,7 @@ func TestUserUseCase_Update(t *testing.T) {
 		existingUser := &entity.User{ID: "user123", Username: "olduser"}
 
 		deps.Repo.On("FindByID", mock.Anything, "user123").Return(existingUser, nil)
-		deps.Repo.On("FindByUsername", mock.Anything, "newuser").Return(nil, gorm.ErrRecordNotFound)
+		deps.Repo.On("FindByUsername", mock.Anything, "newuser").Return(nil, errors.New("user not found"))
 		deps.TM.On("WithinTransaction", mock.Anything, mock.AnythingOfType("func(context.Context) error")).Return(func(ctx context.Context, fn func(context.Context) error) error {
 			return fn(ctx)
 		})
@@ -441,7 +440,7 @@ func TestUserUseCase_Update(t *testing.T) {
 			Name: "New Name",
 		}
 
-		deps.Repo.On("FindByID", mock.Anything, "nonexistent").Return(nil, gorm.ErrRecordNotFound)
+		deps.Repo.On("FindByID", mock.Anything, "nonexistent").Return(nil, errors.New("user not found"))
 
 		result, err := uc.Update(context.Background(), updateReq)
 
@@ -500,9 +499,12 @@ func TestUserUseCase_DeleteUser(t *testing.T) {
 			user: &entity.User{ID: deleteReq.ID, Username: "deletedUser"},
 		},
 		{
-			name:        "Error - User Not Found",
-			findErr:     errors.New("user not found"),
-			expectedErr: exception.ErrNotFound,
+			name:    "No-op - User Not Found (string error)",
+			findErr: errors.New("user not found"),
+		},
+		{
+			name:    "No-op - User Not Found (ErrNotFound)",
+			findErr: exception.ErrNotFound,
 		},
 	}
 
@@ -525,14 +527,62 @@ func TestUserUseCase_DeleteUser(t *testing.T) {
 			err := uc.DeleteUser(context.Background(), actorUserID, deleteReq)
 			if tt.expectedErr != nil {
 				assert.ErrorIs(t, err, tt.expectedErr)
-				deps.AuditUC.AssertNotCalled(t, "LogActivity", mock.Anything, mock.Anything)
 			} else {
 				assert.NoError(t, err)
+			}
+			if tt.findErr != nil {
+				deps.Repo.AssertNotCalled(t, "Delete", mock.Anything, mock.Anything)
+				deps.Enforcer.AssertNotCalled(t, "RemoveFilteredGroupingPolicy", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				deps.AuditUC.AssertNotCalled(t, "LogActivity", mock.Anything, mock.Anything)
+			} else {
 				deps.AuditUC.AssertExpectations(t)
+				deps.Enforcer.AssertExpectations(t)
 			}
 			deps.Repo.AssertExpectations(t)
 		})
 	}
+
+	t.Run("Idempotent - Repeat DeleteUser returns nil with zero extra side effects", func(t *testing.T) {
+		deps, uc := setupUserTest()
+		user := &entity.User{ID: deleteReq.ID, Username: "deletedUser", Email: "deleted@example.com"}
+
+		deps.Repo.On("FindByID", mock.Anything, deleteReq.ID).Return(user, nil).Once()
+		deps.Repo.On("FindByID", mock.Anything, deleteReq.ID).Return(nil, errors.New("user not found")).Once()
+		deps.TM.On("WithinTransaction", mock.Anything, mock.AnythingOfType("func(context.Context) error")).Return(func(ctx context.Context, fn func(context.Context) error) error {
+			return fn(ctx)
+		}).Once()
+		deps.Repo.On("Delete", mock.Anything, deleteReq.ID).Return(nil).Once()
+		deps.Enforcer.On("WithContext", mock.Anything).Return(deps.Enforcer).Once()
+		deps.Enforcer.On("GetRolesForUser", deleteReq.ID, mock.Anything).Return([]string{"role:user"}, nil).Once()
+		deps.Enforcer.On("RemoveFilteredGroupingPolicy", 0, deleteReq.ID, "", "global").Return(true, nil).Once()
+		deps.AuditUC.On("LogActivity", mock.Anything, mock.Anything).Return(nil).Once()
+
+		assert.NoError(t, uc.DeleteUser(context.Background(), actorUserID, deleteReq))
+		assert.NoError(t, uc.DeleteUser(context.Background(), actorUserID, deleteReq))
+
+		deps.Repo.AssertNumberOfCalls(t, "Delete", 1)
+		deps.Enforcer.AssertNumberOfCalls(t, "RemoveFilteredGroupingPolicy", 1)
+		deps.AuditUC.AssertNumberOfCalls(t, "LogActivity", 1)
+		deps.TM.AssertNumberOfCalls(t, "WithinTransaction", 1)
+		deps.Repo.AssertExpectations(t)
+		deps.Enforcer.AssertExpectations(t)
+		deps.AuditUC.AssertExpectations(t)
+	})
+
+	t.Run("Error - Database Error During FindByID", func(t *testing.T) {
+		deps, uc := setupUserTest()
+		dbError := errors.New("database connection lost")
+
+		deps.Repo.On("FindByID", mock.Anything, deleteReq.ID).Return(nil, dbError).Once()
+
+		err := uc.DeleteUser(context.Background(), actorUserID, deleteReq)
+
+		assert.ErrorIs(t, err, dbError)
+		deps.Repo.AssertNotCalled(t, "Delete", mock.Anything, mock.Anything)
+		deps.Enforcer.AssertNotCalled(t, "RemoveFilteredGroupingPolicy", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		deps.AuditUC.AssertNotCalled(t, "LogActivity", mock.Anything, mock.Anything)
+		deps.Repo.AssertExpectations(t)
+	})
 
 	t.Run("Error - SQL Injection Attempt", func(t *testing.T) {
 		_, uc := setupUserTest()
@@ -861,8 +911,8 @@ func TestUserUseCase_Create_Sanitization(t *testing.T) {
 		Username: "userXSS", Email: "xss@example.com", Name: inputName, Password: "password123",
 	}
 
-	deps.Repo.On("FindByUsername", mock.Anything, "userXSS").Return(nil, gorm.ErrRecordNotFound)
-	deps.Repo.On("FindByEmail", mock.Anything, "xss@example.com").Return(nil, gorm.ErrRecordNotFound)
+	deps.Repo.On("FindByUsername", mock.Anything, "userXSS").Return(nil, errors.New("user not found"))
+	deps.Repo.On("FindByEmail", mock.Anything, "xss@example.com").Return(nil, errors.New("user not found"))
 
 	deps.TM.On("WithinTransaction", mock.Anything, mock.AnythingOfType("func(context.Context) error")).Return(func(ctx context.Context, fn func(context.Context) error) error {
 		return fn(ctx)
@@ -903,7 +953,7 @@ func TestUserUseCase_Update_Sanitization(t *testing.T) {
 
 	deps.Repo.On("FindByID", mock.Anything, "user123").Return(existingUser, nil)
 
-	deps.Repo.On("FindByUsername", mock.Anything, expectedUsername).Return(nil, gorm.ErrRecordNotFound)
+	deps.Repo.On("FindByUsername", mock.Anything, expectedUsername).Return(nil, errors.New("user not found"))
 
 	deps.TM.On("WithinTransaction", mock.Anything, mock.AnythingOfType("func(context.Context) error")).Return(func(ctx context.Context, fn func(context.Context) error) error {
 		return fn(ctx)
@@ -1089,7 +1139,7 @@ func TestUserUseCase_UpdateAvatar_UserNotFound(t *testing.T) {
 	fileContent := strings.NewReader("fake-image-data")
 
 	// Mock FindByID - User not found
-	deps.Repo.On("FindByID", ctx, userID).Return(nil, gorm.ErrRecordNotFound)
+	deps.Repo.On("FindByID", ctx, userID).Return(nil, errors.New("user not found"))
 
 	// Execute
 	result, err := uc.UpdateAvatar(ctx, userID, fileContent, filename, contentType)
@@ -1476,7 +1526,7 @@ func TestUserUseCase_SetAvatarURL_UserNotFound(t *testing.T) {
 	userID := "nonexistent-user"
 	url := "https://storage.example.com/avatars/user-123.png"
 
-	deps.Repo.On("FindByID", ctx, userID).Return(nil, gorm.ErrRecordNotFound)
+	deps.Repo.On("FindByID", ctx, userID).Return(nil, errors.New("user not found"))
 
 	err := uc.SetAvatarURL(ctx, userID, url)
 
@@ -1544,7 +1594,7 @@ func TestUserUseCase_GetAvatarUrl_UserNotFound(t *testing.T) {
 
 	userID := "nonexistent-user"
 
-	deps.Repo.On("FindByID", ctx, userID).Return(nil, gorm.ErrRecordNotFound)
+	deps.Repo.On("FindByID", ctx, userID).Return(nil, errors.New("user not found"))
 
 	result, err := uc.GetAvatarUrl(ctx, userID)
 
@@ -1689,7 +1739,7 @@ func TestUserUseCase_Update_Security_UsernameSanitization(t *testing.T) {
 
 	// Mock: Check uniqueness
 	// The usecase should sanitize BEFORE checking uniqueness to ensure we check the actual value to be stored.
-	deps.Repo.On("FindByUsername", mock.Anything, expectedUsername).Return(nil, gorm.ErrRecordNotFound)
+	deps.Repo.On("FindByUsername", mock.Anything, expectedUsername).Return(nil, errors.New("user not found"))
 
 	// Mock: Transaction
 	deps.TM.On("WithinTransaction", mock.Anything, mock.AnythingOfType("func(context.Context) error")).Return(func(ctx context.Context, fn func(context.Context) error) error {
@@ -1834,8 +1884,6 @@ func setupTestUserUseCase() (
 // --- Merged from user_validation_test.go ---
 
 func TestUserXSSValidation(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	v := validator.New()
 	_ = validation.RegisterCustomValidations(v)
 	logger := logrus.New()
@@ -1890,17 +1938,16 @@ func TestUserXSSValidation(t *testing.T) {
 			controller := userHandler.NewUserController(mockUC, logger, v)
 
 			w := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(w)
-
 			jsonBytes, _ := json.Marshal(tt.payload)
-			c.Request, _ = http.NewRequest(tt.method, tt.url, bytes.NewBuffer(jsonBytes))
-			c.Request.Header.Set("Content-Type", "application/json")
-			c.Set("user_id", "1")
+			req, _ := http.NewRequest(tt.method, tt.url, bytes.NewBuffer(jsonBytes))
+			req.Header.Set("Content-Type", "application/json")
+			ctx := delivery.SetContextValue(req.Context(), delivery.UserIDKey, "1")
+			req = req.WithContext(ctx)
 
 			if tt.method == "POST" {
-				controller.RegisterUser(c)
+				controller.HTTPRegisterUser(w, req)
 			} else {
-				controller.UpdateUser(c)
+				controller.HTTPUpdateUser(w, req)
 			}
 
 			assert.Equal(t, tt.expectedCode, w.Code)

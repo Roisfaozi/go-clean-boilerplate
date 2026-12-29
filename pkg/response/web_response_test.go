@@ -39,14 +39,30 @@ func TestWebResponseSuccess_OmitEmpty(t *testing.T) {
 
 func TestWebResponseError_JSONMarshalling(t *testing.T) {
 	resp := response.WebResponseError[any]{
-		Message: "Something went wrong",
-		Error:   "internal error",
+		Message:   "Something went wrong",
+		Error:     "internal error",
+		Code:      "INTERNAL_SERVER_ERROR",
+		RequestID: "req-123",
 	}
 
 	data, err := json.Marshal(resp)
 	assert.NoError(t, err)
 	assert.Contains(t, string(data), `"message":"Something went wrong"`)
 	assert.Contains(t, string(data), `"error":"internal error"`)
+	assert.Contains(t, string(data), `"code":"INTERNAL_SERVER_ERROR"`)
+	assert.Contains(t, string(data), `"request_id":"req-123"`)
+}
+
+func TestWebResponseError_OmitEmptyOptionalFields(t *testing.T) {
+	resp := response.WebResponseError[any]{
+		Message: "bad input",
+		Error:   "bad request",
+	}
+
+	data, err := json.Marshal(resp)
+	assert.NoError(t, err)
+	assert.NotContains(t, string(data), `"code"`)
+	assert.NotContains(t, string(data), `"request_id"`)
 }
 
 func TestPageResponse_JSONMarshalling(t *testing.T) {

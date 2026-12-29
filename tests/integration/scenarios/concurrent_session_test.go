@@ -27,7 +27,7 @@ func TestScenario_Auth_ConcurrentSessions(t *testing.T) {
 	defer env.Cleanup()
 	setup.CleanupDatabase(t, env.DB)
 
-	tm := tx.NewTransactionManager(env.DB, env.Logger)
+	tm := tx.NewSQLXTransactionManager(env.SQLXDB, env.Logger)
 	uRepo := userRepo.NewUserRepository(env.DB, env.Logger)
 	tRepo := authRepo.NewTokenRepositoryRedis(env.Redis, env.Logger, env.DB, &util.RealClock{})
 	jwtManager := jwt.NewJWTManager("secret", "refresh", 15*time.Minute, 24*time.Hour)
@@ -58,10 +58,10 @@ func TestScenario_Auth_ConcurrentSessions(t *testing.T) {
 	err = authService.RevokeToken(context.Background(), user.ID, claimsA.SessionID)
 	require.NoError(t, err)
 
-	_, err = authService.ValidateAccessToken(tokenA)
+	_, err = authService.ValidateAccessToken(context.Background(), tokenA)
 	assert.Error(t, err, "Session A should be revoked")
 
-	claimsB, err := authService.ValidateAccessToken(tokenB)
+	claimsB, err := authService.ValidateAccessToken(context.Background(), tokenB)
 	assert.NoError(t, err, "Session B should remain active")
 	assert.Equal(t, user.ID, claimsB.UserID)
 

@@ -19,9 +19,9 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/util"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/ws"
 	"github.com/go-playground/validator/v10"
+	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
-	"gorm.io/gorm"
 )
 
 type AuthModule struct {
@@ -35,7 +35,7 @@ func NewAuthModule(
 	lockoutDuration time.Duration,
 	maxConcurrentSessions int,
 	jwtManager *jwt.JWTManager,
-	db *gorm.DB,
+	db *sqlx.DB,
 	redisClient *redis.Client,
 	log *logrus.Logger,
 	validate *validator.Validate,
@@ -76,6 +76,9 @@ func NewAuthModule(
 		ssoProviders,
 		frontendBaseURL,
 	)
+	if svc, ok := authUseCase.(*usecase.Service); ok {
+		svc.SetRedisClient(redisClient)
+	}
 	authController := http.NewAuthController(authUseCase, log, validate, cookieCfg)
 
 	return &AuthModule{
