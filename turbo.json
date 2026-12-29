@@ -13,6 +13,10 @@
       "dependsOn": ["^lint"],
       "outputs": []
     },
+    "lint:check": {
+      "dependsOn": ["^lint:check"],
+      "outputs": []
+    },
     "test": {
       "dependsOn": ["^test"],
       "outputs": []

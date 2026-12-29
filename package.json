@@ -7,6 +7,7 @@
     "dev:client": "pnpm --filter casbin-client dev",
     "build": "turbo run build",
     "lint": "turbo run lint",
+    "lint:check": "turbo run lint:check",
     "test": "turbo run test",
     "typecheck": "turbo run typecheck",
     "go:run": "make run",

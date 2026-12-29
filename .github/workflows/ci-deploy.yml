@@ -1,0 +1,68 @@
+name: CI - Deploy & Infrastructure Validation
+
+on:
+  push:
+    branches:
+      - dev
+      - staging
+      - stagging
+      - master
+    paths:
+      - "deploy/**"
+      - "docker-compose*.yml"
+      - ".github/workflows/ci-deploy.yml"
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches:
+      - dev
+      - staging
+      - stagging
+      - master
+    paths:
+      - "deploy/**"
+      - "docker-compose*.yml"
+      - ".github/workflows/ci-deploy.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  validate-infra:
+    name: Validate Compose & Gateway Configs
+    runs-on: ubuntu-latest
+    if: |
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+        !startsWith(github.event.head_commit.message, 'Merge pull request') &&
+        !startsWith(github.event.head_commit.message, 'Merge branch') &&
+        !startsWith(github.event.head_commit.message, 'Merge ') &&
+        !startsWith(github.event.head_commit.message, 'merge:')
+      )
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Validate docker-compose.yml
+        run: docker compose --env-file deploy/ci-validate.env -f docker-compose.yml config --quiet
+
+      - name: Validate docker-compose.dev.yml
+        run: docker compose --env-file deploy/ci-validate.env -f docker-compose.dev.yml config --quiet
+
+      - name: Validate docker-compose.prod.yml
+        run: docker compose --env-file deploy/ci-validate.env -f docker-compose.prod.yml config --quiet
+
+      - name: Test Nginx Configuration Syntax
+        run: |
+          docker run --rm \
+            --add-host app-blue:127.0.0.1 --add-host app-green:127.0.0.1 \
+            -v "$(pwd)/deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" \
+            -v "$(pwd)/deploy/nginx/upstream.conf:/etc/nginx/conf.d/upstream.conf:ro" \
+            nginx:1.27-alpine nginx -t
+
+      - name: Check deploy scripts syntax
+        run: |
+          for f in deploy/scripts/*.sh; do bash -n "$f"; done

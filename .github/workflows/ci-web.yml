@@ -1,0 +1,90 @@
+name: CI - Frontend Web
+
+on:
+  push:
+    branches:
+      - dev
+      - staging
+      - stagging
+      - master
+    paths:
+      - "apps/web/**"
+      - "packages/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "biome.jsonc"
+      - ".github/workflows/ci-web.yml"
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches:
+      - dev
+      - staging
+      - stagging
+      - master
+    paths:
+      - "apps/web/**"
+      - "packages/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "biome.jsonc"
+      - ".github/workflows/ci-web.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  web-quality:
+    name: Web Quality & Build
+    runs-on: ubuntu-latest
+    if: |
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+        !startsWith(github.event.head_commit.message, 'Merge pull request') &&
+        !startsWith(github.event.head_commit.message, 'Merge branch') &&
+        !startsWith(github.event.head_commit.message, 'Merge ') &&
+        !startsWith(github.event.head_commit.message, 'merge:')
+      )
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 11.20.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v6.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint web app
+        run: pnpm --filter casbin-web lint:check
+
+      - name: Lint shared packages
+        run: pnpm --filter "@casbin/*" lint:check
+
+      - name: Typecheck web app
+        run: pnpm --filter casbin-web typecheck
+
+      - name: Typecheck shared packages
+        run: pnpm --filter "@casbin/*" typecheck
+
+      - name: Run web unit tests
+        run: pnpm --filter casbin-web test
+
+      - name: Build web app
+        run: pnpm --filter casbin-web build
+        env:
+          CI: true
+          NEXT_TELEMETRY_DISABLED: 1
