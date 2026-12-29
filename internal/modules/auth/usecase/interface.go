@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/auth/model"
+	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/auth/repository"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/user/entity"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/exception"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/jwt"
@@ -21,13 +22,14 @@ var (
 	ErrAccountSuspended         = exception.ErrForbidden
 	ErrAccountLocked            = exception.ErrForbidden
 	ErrTooManySessions          = exception.ErrTooManyRequests
+	ErrSessionStoreUnavailable  = repository.ErrSessionStoreUnavailable
 )
 
 type AuthUseCase interface {
 	GenerateAccessToken(user *entity.User) (string, error)
 	GenerateRefreshToken(user *entity.User) (string, error)
-	ValidateAccessToken(token string) (*jwt.Claims, error)
-	ValidateRefreshToken(token string) (*jwt.Claims, error)
+	ValidateAccessToken(ctx context.Context, token string) (*jwt.Claims, error)
+	ValidateRefreshToken(ctx context.Context, token string) (*jwt.Claims, error)
 	RevokeToken(ctx context.Context, userID, sessionID string) error
 
 	Register(ctx context.Context, request model.RegisterRequest) (*model.LoginResponse, string, error)

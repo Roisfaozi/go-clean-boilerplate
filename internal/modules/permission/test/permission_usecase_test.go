@@ -65,8 +65,11 @@ func TestAssignRoleToUser_Success(t *testing.T) {
 	// Mock RoleRepo
 	deps.RoleRepo.On("FindByName", mock.Anything, roleName).Return(&roleEntity.Role{Name: roleName}, nil)
 
+	deps.Enforcer.On("GetRolesForUser", userID, "global").Return([]string{"viewer"}, nil)
 	deps.Enforcer.On("RemoveFilteredGroupingPolicy", 0, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
 	deps.Enforcer.On("AddGroupingPolicy", mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+	deps.AuditUC.On("LogActivity", mock.Anything, mock.Anything).Return(nil)
+	deps.Enforcer.On("LoadPolicy").Return(nil)
 
 	err := uc.AssignRoleToUser(ctx, userID, roleName, "global")
 
@@ -74,6 +77,7 @@ func TestAssignRoleToUser_Success(t *testing.T) {
 	deps.UserRepo.AssertExpectations(t)
 	deps.RoleRepo.AssertExpectations(t)
 	deps.Enforcer.AssertExpectations(t)
+	deps.AuditUC.AssertExpectations(t)
 }
 
 func TestAssignRoleToUser_UserNotFound(t *testing.T) {
@@ -152,6 +156,7 @@ func TestAssignRoleToUser_EnforcerRemoveError(t *testing.T) {
 	deps.UserRepo.On("FindByID", mock.Anything, userID).Return(&userEntity.User{ID: userID}, nil)
 	deps.RoleRepo.On("FindByName", mock.Anything, roleName).Return(&roleEntity.Role{Name: roleName}, nil)
 
+	deps.Enforcer.On("GetRolesForUser", userID, "global").Return([]string{"viewer"}, nil)
 	deps.Enforcer.On("RemoveFilteredGroupingPolicy", 0, mock.Anything, mock.Anything, mock.Anything).Return(false, errors.New("casbin error"))
 
 	err := uc.AssignRoleToUser(ctx, userID, roleName, "global")
@@ -169,6 +174,7 @@ func TestAssignRoleToUser_EnforcerAddError(t *testing.T) {
 	deps.UserRepo.On("FindByID", mock.Anything, userID).Return(&userEntity.User{ID: userID}, nil)
 	deps.RoleRepo.On("FindByName", mock.Anything, roleName).Return(&roleEntity.Role{Name: roleName}, nil)
 
+	deps.Enforcer.On("GetRolesForUser", userID, "global").Return([]string{"viewer"}, nil)
 	deps.Enforcer.On("RemoveFilteredGroupingPolicy", 0, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
 	deps.Enforcer.On("AddGroupingPolicy", mock.Anything, mock.Anything, mock.Anything).Return(false, errors.New("casbin error"))
 

@@ -58,10 +58,10 @@ func TestScenario_Auth_ConcurrentSessions(t *testing.T) {
 	err = authService.RevokeToken(context.Background(), user.ID, claimsA.SessionID)
 	require.NoError(t, err)
 
-	_, err = authService.ValidateAccessToken(tokenA)
+	_, err = authService.ValidateAccessToken(context.Background(), tokenA)
 	assert.Error(t, err, "Session A should be revoked")
 
-	claimsB, err := authService.ValidateAccessToken(tokenB)
+	claimsB, err := authService.ValidateAccessToken(context.Background(), tokenB)
 	assert.NoError(t, err, "Session B should remain active")
 	assert.Equal(t, user.ID, claimsB.UserID)
 

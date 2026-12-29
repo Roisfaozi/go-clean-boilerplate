@@ -13,6 +13,7 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/auth/model"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/auth/repository"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/util"
+	"github.com/alicebob/miniredis/v2"
 	_ "github.com/glebarez/go-sqlite"
 	"github.com/go-redis/redismock/v9"
 	"github.com/jmoiron/sqlx"
@@ -327,6 +328,8 @@ func TestTokenRepository_GetToken_RedisError(t *testing.T) {
 
 	resultToken, err := repo.GetToken(context.Background(), userID, sessionID)
 	assert.Error(t, err)
+	assert.ErrorIs(t, err, repository.ErrSessionStoreUnavailable)
+	assert.ErrorIs(t, err, redisErr)
 	assert.Nil(t, resultToken)
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
@@ -717,4 +720,88 @@ func TestTokenRepository_CountActiveSessions_EdgeAndVuln(t *testing.T) {
 		assert.Equal(t, 0, count)
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
+}
+
+func TestTokenRepository_RotateSession_AtomicLua(t *testing.T) {
+	mr, err := miniredis.Run()
+	assert.NoError(t, err)
+	defer mr.Close()
+
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer func() { _ = rdb.Close() }()
+
+	logger := logrus.New()
+	logger.SetOutput(&NoOpWriter{})
+
+	now := time.Now().Round(time.Second)
+	clock := &util.MockClock{CurrentTime: now}
+	repo := repository.NewTokenRepositoryRedis(rdb, logger, nil, clock)
+	ctx := context.Background()
+
+	oldSession := &model.Auth{
+		ID:           "sess-old",
+		UserID:       "user-1",
+		AccessToken:  "acc-hash-old",
+		RefreshToken: "ref-hash-old",
+		CreatedAt:    now,
+		UpdatedAt:    now,
+		ExpiresAt:    now.Add(time.Hour),
+	}
+	assert.NoError(t, repo.StoreToken(ctx, oldSession))
+
+	// Mismatched refresh hash must fail and preserve old session.
+	newSession := &model.Auth{
+		ID:           "sess-new",
+		UserID:       "user-1",
+		AccessToken:  "acc-hash-new",
+		RefreshToken: "ref-hash-new",
+		CreatedAt:    now,
+		UpdatedAt:    now,
+		ExpiresAt:    now.Add(time.Hour),
+	}
+	err = repo.RotateSession(ctx, "user-1", "sess-old", "wrong-hash", newSession)
+	assert.ErrorIs(t, err, repository.ErrSessionNotFound)
+
+	stillOld, err := repo.GetToken(ctx, "user-1", "sess-old")
+	assert.NoError(t, err)
+	assert.NotNil(t, stillOld)
+
+	// Matching hash atomically deletes old session and stores new session.
+	err = repo.RotateSession(ctx, "user-1", "sess-old", "ref-hash-old", newSession)
+	assert.NoError(t, err)
+
+	gotOld, err := repo.GetToken(ctx, "user-1", "sess-old")
+	assert.NoError(t, err)
+	assert.Nil(t, gotOld)
+
+	gotNew, err := repo.GetToken(ctx, "user-1", "sess-new")
+	assert.NoError(t, err)
+	assert.NotNil(t, gotNew)
+	assert.Equal(t, "ref-hash-new", gotNew.RefreshToken)
+
+	sessions, err := repo.GetUserSessions(ctx, "user-1")
+	assert.NoError(t, err)
+	assert.Len(t, sessions, 1)
+	assert.Equal(t, "sess-new", sessions[0].ID)
+
+	// Reusing old session ID again fails with ErrSessionNotFound.
+	err = repo.RotateSession(ctx, "user-1", "sess-old", "ref-hash-old", &model.Auth{
+		ID:           "sess-third",
+		UserID:       "user-1",
+		AccessToken:  "acc-3",
+		RefreshToken: "ref-3",
+		ExpiresAt:    now.Add(time.Hour),
+	})
+	assert.ErrorIs(t, err, repository.ErrSessionNotFound)
+
+	// Closed Redis returns ErrSessionStoreUnavailable (never ErrSessionNotFound).
+	mr.Close()
+	err = repo.RotateSession(ctx, "user-1", "sess-new", "ref-hash-new", &model.Auth{
+		ID:           "sess-down",
+		UserID:       "user-1",
+		AccessToken:  "acc-down",
+		RefreshToken: "ref-down",
+		ExpiresAt:    now.Add(time.Hour),
+	})
+	assert.ErrorIs(t, err, repository.ErrSessionStoreUnavailable)
 }

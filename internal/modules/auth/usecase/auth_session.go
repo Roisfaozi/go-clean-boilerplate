@@ -13,6 +13,7 @@ import (
 
 	auditModel "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/model"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/auth/model"
+	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/auth/repository"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/user/entity"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/exception"
@@ -174,10 +175,10 @@ func hashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Service) generateAndStoreTokenPair(ctx context.Context, userContext model.UserSessionContext) (string, string, string, error) {
+func (s *Service) buildTokenPairSession(userContext model.UserSessionContext) (string, string, string, *model.Auth, error) {
 	uid, err := uuid.NewV7()
 	if err != nil {
-		return "", "", "", fmt.Errorf("failed to generate session id: %w", err)
+		return "", "", "", nil, fmt.Errorf("failed to generate session id: %w", err)
 	}
 	sessionID := uid.String()
 
@@ -189,7 +190,7 @@ func (s *Service) generateAndStoreTokenPair(ctx context.Context, userContext mod
 		OrgID:     userContext.OrgID,
 	})
 	if err != nil {
-		return "", "", "", fmt.Errorf("failed to generate token pair: %w", err)
+		return "", "", "", nil, fmt.Errorf("failed to generate token pair: %w", err)
 	}
 
 	now := time.Now()
@@ -201,6 +202,15 @@ func (s *Service) generateAndStoreTokenPair(ctx context.Context, userContext mod
 		CreatedAt:    now,
 		UpdatedAt:    now,
 		ExpiresAt:    now.Add(s.jwtManager.GetRefreshTokenDuration()),
+	}
+
+	return accessToken, refreshToken, sessionID, session, nil
+}
+
+func (s *Service) generateAndStoreTokenPair(ctx context.Context, userContext model.UserSessionContext) (string, string, string, error) {
+	accessToken, refreshToken, sessionID, session, err := s.buildTokenPairSession(userContext)
+	if err != nil {
+		return "", "", "", err
 	}
 
 	if err := s.tokenRepo.StoreToken(ctx, session); err != nil {
@@ -415,8 +425,9 @@ func (s *Service) issueNewLoginSession(ctx context.Context, user *entity.User, r
 
 func (s *Service) RefreshToken(ctx context.Context, refreshToken string) (*model.TokenResponse, string, error) {
 	refreshKey := sha256.Sum256([]byte(refreshToken))
-	result, err, _ := s.refreshGroup.Do(hex.EncodeToString(refreshKey[:]), func() (interface{}, error) {
-		claims, err := s.ValidateRefreshToken(refreshToken)
+	refreshTokenHash := hex.EncodeToString(refreshKey[:])
+	result, err, _ := s.refreshGroup.Do(refreshTokenHash, func() (interface{}, error) {
+		claims, err := s.ValidateRefreshToken(ctx, refreshToken)
 		if err != nil {
 			return nil, err
 		}
@@ -443,18 +454,37 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken string) (*model
 			}
 		}
 
-		if err := s.RevokeToken(ctx, claims.UserID, claims.SessionID); err != nil {
-			s.log.WithContext(ctx).WithError(err).Error("Failed to revoke old session during refresh")
-			return nil, fmt.Errorf("failed to revoke old session during refresh: %w", err)
-		}
-
-		newAccessToken, newRefreshToken, _, err := s.generateAndStoreTokenPair(ctx, model.UserSessionContext{
+		newAccessToken, newRefreshToken, newSessionID, newSession, err := s.buildTokenPairSession(model.UserSessionContext{
 			UserID:   user.ID,
 			Role:     userRole,
 			Username: user.Username,
 		})
 		if err != nil {
 			return nil, err
+		}
+
+		if err := s.tokenRepo.RotateSession(ctx, claims.UserID, claims.SessionID, refreshTokenHash, newSession); err != nil {
+			if errors.Is(err, repository.ErrSessionNotFound) || errors.Is(err, ErrTokenRevoked) {
+				s.evictLoginReplayBySession(claims.UserID, claims.SessionID)
+				return nil, ErrTokenRevoked
+			}
+			if errors.Is(err, ErrSessionStoreUnavailable) {
+				s.log.WithContext(ctx).WithError(err).Error("Session store unavailable during refresh rotation")
+				return nil, err
+			}
+			s.log.WithContext(ctx).WithError(err).Error("Failed to atomically rotate session during refresh")
+			return nil, fmt.Errorf("failed to rotate session during refresh: %w", err)
+		}
+
+		s.evictLoginReplayBySession(claims.UserID, claims.SessionID)
+
+		if s.taskDistributor != nil {
+			_ = s.taskDistributor.DistributeTaskAuditLog(ctx, auditModel.CreateAuditLogRequest{
+				UserID:   user.ID,
+				Action:   "TOKEN_REFRESH",
+				Entity:   "Auth",
+				EntityID: newSessionID,
+			})
 		}
 
 		return &refreshResult{
@@ -496,26 +526,35 @@ type refreshResult struct {
 	refreshToken  string
 }
 
-func (s *Service) ValidateAccessToken(tokenString string) (*jwt.Claims, error) {
+func (s *Service) ValidateAccessToken(ctx context.Context, tokenString string) (*jwt.Claims, error) {
 	claims, err := s.jwtManager.ValidateAccessToken(tokenString)
 	if err != nil {
 		return nil, ErrInvalidToken
 	}
-	return s.validateSession(claims, tokenString)
+	return s.validateSession(ctx, claims, tokenString, "access")
 }
 
-func (s *Service) ValidateRefreshToken(tokenString string) (*jwt.Claims, error) {
+func (s *Service) ValidateRefreshToken(ctx context.Context, tokenString string) (*jwt.Claims, error) {
 	claims, err := s.jwtManager.ValidateRefreshToken(tokenString)
 	if err != nil {
 		return nil, ErrInvalidToken
 	}
-	return s.validateSession(claims, tokenString)
+	return s.validateSession(ctx, claims, tokenString, "refresh")
 }
 
-func (s *Service) validateSession(claims *jwt.Claims, tokenString string) (*jwt.Claims, error) {
-	savedSession, err := s.tokenRepo.GetToken(context.Background(), claims.UserID, claims.SessionID)
+func (s *Service) validateSession(ctx context.Context, claims *jwt.Claims, tokenString string, tokenType string) (*jwt.Claims, error) {
+	savedSession, err := s.tokenRepo.GetToken(ctx, claims.UserID, claims.SessionID)
 	if err != nil {
-		return nil, ErrTokenRevoked
+		switch {
+		case errors.Is(err, exception.ErrNotFound), errors.Is(err, repository.ErrSessionNotFound), errors.Is(err, ErrTokenRevoked):
+			return nil, ErrTokenRevoked
+		case errors.Is(err, ErrAccountSuspended), errors.Is(err, exception.ErrForbidden):
+			return nil, err
+		case errors.Is(err, ErrSessionStoreUnavailable):
+			return nil, err
+		default:
+			return nil, fmt.Errorf("%w: %w", ErrSessionStoreUnavailable, err)
+		}
 	}
 
 	if savedSession == nil {
@@ -523,10 +562,19 @@ func (s *Service) validateSession(claims *jwt.Claims, tokenString string) (*jwt.
 	}
 
 	tokenHash := hashToken(tokenString)
-	isAccessToken := savedSession.AccessToken == tokenHash
-	isRefreshToken := savedSession.RefreshToken == tokenHash
-	if !isAccessToken && !isRefreshToken {
-		return nil, ErrTokenRevoked
+	switch tokenType {
+	case "access":
+		if savedSession.AccessToken != tokenHash {
+			return nil, ErrTokenRevoked
+		}
+	case "refresh":
+		if savedSession.RefreshToken != tokenHash {
+			return nil, ErrTokenRevoked
+		}
+	default:
+		if savedSession.AccessToken != tokenHash && savedSession.RefreshToken != tokenHash {
+			return nil, ErrTokenRevoked
+		}
 	}
 
 	return claims, nil

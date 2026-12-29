@@ -1,6 +1,10 @@
 package usecase
 
-import "context"
+import (
+	"context"
+
+	"github.com/Roisfaozi/go-clean-boilerplate/pkg/tx"
+)
 
 type IEnforcer interface {
 	WithContext(ctx context.Context) IEnforcer
@@ -20,4 +24,14 @@ type IEnforcer interface {
 	GetUsersForRole(name string, domain ...string) ([]string, error)
 	SavePolicy() error
 	LoadPolicy() error
+}
+
+// PolicyUpdateNotifier publishes policy revision updates to distributed watchers after commit.
+type PolicyUpdateNotifier interface {
+	NotifyPolicyUpdated() error
+}
+
+// TransactionManagerProvider exposes a transaction manager backed by the enforcer's DB when available.
+type TransactionManagerProvider interface {
+	TransactionManager() tx.WithTransactionManager
 }

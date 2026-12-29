@@ -10,6 +10,7 @@ import (
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/stats/model"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/database"
+	"github.com/Roisfaozi/go-clean-boilerplate/pkg/exception"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/tx"
 	"github.com/jmoiron/sqlx"
 	"github.com/sirupsen/logrus"
@@ -19,6 +20,9 @@ type StatsUseCase interface {
 	GetDashboardSummary(ctx context.Context) (*model.DashboardSummary, error)
 	GetDashboardActivity(ctx context.Context, days int) (*model.DashboardActivity, error)
 	GetSystemInsights(ctx context.Context) (*model.SystemInsights, error)
+	GetPlatformDashboardSummary(ctx context.Context) (*model.DashboardSummary, error)
+	GetPlatformDashboardActivity(ctx context.Context, days int) (*model.DashboardActivity, error)
+	GetPlatformSystemInsights(ctx context.Context) (*model.SystemInsights, error)
 }
 
 type statsUseCase struct {
@@ -40,11 +44,31 @@ func (u *statsUseCase) getDB(ctx context.Context) tx.DBTX {
 	return u.db
 }
 
-func (u *statsUseCase) countWithOrg(ctx context.Context, table string, col string) int64 {
+func (u *statsUseCase) countWithStrictOrg(ctx context.Context, table string, col string) (int64, error) {
 	whereClauses := []string{fmt.Sprintf("%s.deleted_at = 0", table)}
 	var args []any
 
-	orgClause, orgArgs := database.SQLOrganizationClause(ctx, fmt.Sprintf("%s.%s", table, col))
+	orgClause, orgArgs, err := database.SQLStrictOrganizationClause(ctx, fmt.Sprintf("%s.%s", table, col))
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", exception.ErrForbidden, err)
+	}
+	whereClauses = append(whereClauses, orgClause)
+	args = append(args, orgArgs...)
+
+	query := fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE %s`, table, strings.Join(whereClauses, " AND "))
+	var count int64
+	_ = u.getDB(ctx).GetContext(ctx, &count, query, args...)
+	return count, nil
+}
+
+func (u *statsUseCase) countWithPlatformScope(ctx context.Context, table string, col string) (int64, error) {
+	whereClauses := []string{fmt.Sprintf("%s.deleted_at = 0", table)}
+	var args []any
+
+	orgClause, orgArgs, err := database.SQLPlatformOrganizationClause(ctx, fmt.Sprintf("%s.%s", table, col))
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", exception.ErrForbidden, err)
+	}
 	if orgClause != "" {
 		whereClauses = append(whereClauses, orgClause)
 		args = append(args, orgArgs...)
@@ -53,33 +77,32 @@ func (u *statsUseCase) countWithOrg(ctx context.Context, table string, col strin
 	query := fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE %s`, table, strings.Join(whereClauses, " AND "))
 	var count int64
 	_ = u.getDB(ctx).GetContext(ctx, &count, query, args...)
-	return count
+	return count, nil
 }
 
 func (u *statsUseCase) GetDashboardSummary(ctx context.Context) (*model.DashboardSummary, error) {
+	orgClause, orgArgs, err := database.SQLStrictOrganizationClause(ctx, "organization_id")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", exception.ErrForbidden, err)
+	}
+
 	var summary model.DashboardSummary
 
-	orgID := database.GetOrganizationID(ctx)
-	if orgID != "" {
-		var totalUsers int64
-		query := `SELECT COUNT(DISTINCT user_id) FROM organization_members WHERE organization_id = ?`
-		_ = u.getDB(ctx).GetContext(ctx, &totalUsers, query, orgID)
-		summary.TotalUsers = totalUsers
-	} else {
-		summary.TotalUsers = u.countWithOrg(ctx, "users", "organization_id")
+	var totalUsers int64
+	queryUsers := fmt.Sprintf(`SELECT COUNT(DISTINCT user_id) FROM organization_members WHERE %s`, orgClause)
+	_ = u.getDB(ctx).GetContext(ctx, &totalUsers, queryUsers, orgArgs...)
+	summary.TotalUsers = totalUsers
+
+	summary.TotalRoles, err = u.countWithStrictOrg(ctx, "roles", "organization_id")
+	if err != nil {
+		return nil, err
+	}
+	summary.TotalAuditLogs, err = u.countWithStrictOrg(ctx, "audit_logs", "organization_id")
+	if err != nil {
+		return nil, err
 	}
 
-	summary.TotalRoles = u.countWithOrg(ctx, "roles", "organization_id")
-	summary.TotalAuditLogs = u.countWithOrg(ctx, "audit_logs", "organization_id")
-
-	// Organization members count
-	whereClauses := []string{"1=1"}
-	var orgArgs []any
-	if orgID != "" {
-		whereClauses = append(whereClauses, "organization_id = ?")
-		orgArgs = append(orgArgs, orgID)
-	}
-	queryMem := fmt.Sprintf(`SELECT COUNT(*) FROM organization_members WHERE %s`, strings.Join(whereClauses, " AND "))
+	queryMem := fmt.Sprintf(`SELECT COUNT(*) FROM organization_members WHERE %s`, orgClause)
 	var totalOrgMembers int64
 	_ = u.getDB(ctx).GetContext(ctx, &totalOrgMembers, queryMem, orgArgs...)
 	summary.TotalOrgMembers = totalOrgMembers
@@ -87,7 +110,66 @@ func (u *statsUseCase) GetDashboardSummary(ctx context.Context) (*model.Dashboar
 	return &summary, nil
 }
 
+func (u *statsUseCase) GetPlatformDashboardSummary(ctx context.Context) (*model.DashboardSummary, error) {
+	orgClause, orgArgs, err := database.SQLPlatformOrganizationClause(ctx, "organization_id")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", exception.ErrForbidden, err)
+	}
+
+	var summary model.DashboardSummary
+
+	if orgClause != "" {
+		var totalUsers int64
+		query := fmt.Sprintf(`SELECT COUNT(DISTINCT user_id) FROM organization_members WHERE %s`, orgClause)
+		_ = u.getDB(ctx).GetContext(ctx, &totalUsers, query, orgArgs...)
+		summary.TotalUsers = totalUsers
+	} else {
+		summary.TotalUsers, err = u.countWithPlatformScope(ctx, "users", "organization_id")
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	summary.TotalRoles, err = u.countWithPlatformScope(ctx, "roles", "organization_id")
+	if err != nil {
+		return nil, err
+	}
+	summary.TotalAuditLogs, err = u.countWithPlatformScope(ctx, "audit_logs", "organization_id")
+	if err != nil {
+		return nil, err
+	}
+
+	whereClauses := []string{"1=1"}
+	var memArgs []any
+	if orgClause != "" {
+		whereClauses = append(whereClauses, orgClause)
+		memArgs = append(memArgs, orgArgs...)
+	}
+	queryMem := fmt.Sprintf(`SELECT COUNT(*) FROM organization_members WHERE %s`, strings.Join(whereClauses, " AND "))
+	var totalOrgMembers int64
+	_ = u.getDB(ctx).GetContext(ctx, &totalOrgMembers, queryMem, memArgs...)
+	summary.TotalOrgMembers = totalOrgMembers
+
+	return &summary, nil
+}
+
 func (u *statsUseCase) GetDashboardActivity(ctx context.Context, days int) (*model.DashboardActivity, error) {
+	orgClause, orgArgs, err := database.SQLStrictOrganizationClause(ctx, "organization_id")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", exception.ErrForbidden, err)
+	}
+	return u.queryDashboardActivity(ctx, days, orgClause, orgArgs)
+}
+
+func (u *statsUseCase) GetPlatformDashboardActivity(ctx context.Context, days int) (*model.DashboardActivity, error) {
+	orgClause, orgArgs, err := database.SQLPlatformOrganizationClause(ctx, "organization_id")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", exception.ErrForbidden, err)
+	}
+	return u.queryDashboardActivity(ctx, days, orgClause, orgArgs)
+}
+
+func (u *statsUseCase) queryDashboardActivity(ctx context.Context, days int, orgClause string, orgArgs []any) (*model.DashboardActivity, error) {
 	if days <= 0 {
 		days = 7
 	}
@@ -110,7 +192,6 @@ func (u *statsUseCase) GetDashboardActivity(ctx context.Context, days int) (*mod
 		whereClauses := []string{"deleted_at = 0", "created_at >= ?", "created_at <= ?"}
 		args := []any{startOfDay, endOfDay}
 
-		orgClause, orgArgs := database.SQLOrganizationClause(ctx, "organization_id")
 		if orgClause != "" {
 			whereClauses = append(whereClauses, orgClause)
 			args = append(args, orgArgs...)
@@ -138,12 +219,28 @@ func (u *statsUseCase) GetDashboardActivity(ctx context.Context, days int) (*mod
 }
 
 func (u *statsUseCase) GetSystemInsights(ctx context.Context) (*model.SystemInsights, error) {
+	orgClause, orgArgs, err := database.SQLStrictOrganizationClause(ctx, "om.organization_id")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", exception.ErrForbidden, err)
+	}
+	return u.querySystemInsights(ctx, orgClause, orgArgs)
+}
+
+func (u *statsUseCase) GetPlatformSystemInsights(ctx context.Context) (*model.SystemInsights, error) {
+	orgClause, orgArgs, err := database.SQLPlatformOrganizationClause(ctx, "om.organization_id")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", exception.ErrForbidden, err)
+	}
+	return u.querySystemInsights(ctx, orgClause, orgArgs)
+}
+
+func (u *statsUseCase) querySystemInsights(ctx context.Context, orgClause string, orgArgs []any) (*model.SystemInsights, error) {
 	whereClauses := []string{"1=1"}
 	var args []any
 
-	if orgID := database.GetOrganizationID(ctx); orgID != "" {
-		whereClauses = append(whereClauses, "om.organization_id = ?")
-		args = append(args, orgID)
+	if orgClause != "" {
+		whereClauses = append(whereClauses, orgClause)
+		args = append(args, orgArgs...)
 	}
 
 	query := fmt.Sprintf(`
