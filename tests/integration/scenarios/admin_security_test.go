@@ -37,7 +37,7 @@ func TestScenario_AdminSecurity_AccountSuspension(t *testing.T) {
 	defer env.Cleanup()
 	setup.CleanupDatabase(t, env.DB)
 
-	tm := tx.NewTransactionManager(env.DB, env.Logger)
+	tm := tx.NewSQLXTransactionManager(env.SQLXDB, env.Logger)
 	uRepo := userRepo.NewUserRepository(env.DB, env.Logger)
 	tRepo := authRepo.NewTokenRepositoryRedis(env.Redis, env.Logger, env.DB, &util.RealClock{})
 	aucRepo := auditRepo.NewAuditRepository(env.DB, env.Logger)
@@ -71,7 +71,7 @@ func TestScenario_AdminSecurity_AccountSuspension(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, sessionsAfterBan, "All sessions should be revoked after ban")
 
-	_, err = authService.ValidateAccessToken(loginResp.AccessToken)
+	_, err = authService.ValidateAccessToken(context.Background(), loginResp.AccessToken)
 	assert.Error(t, err, "Token should be invalid after revocation")
 }
 
@@ -80,10 +80,10 @@ func TestScenario_AdminSecurity_RBAC_Lifecycle(t *testing.T) {
 	defer env.Cleanup()
 	setup.CleanupDatabase(t, env.DB)
 
-	rRepo := roleRepo.NewRoleRepository(env.DB, env.Logger)
+	rRepo := roleRepo.NewRoleRepository(env.SQLXDB, env.Logger)
 	uRepoData := userRepo.NewUserRepository(env.DB, env.Logger)
-	aRepo := accessRepo.NewAccessRepository(env.DB, env.Logger)
-	tm := tx.NewTransactionManager(env.DB, env.Logger)
+	aRepo := accessRepo.NewAccessRepository(env.SQLXDB, env.Logger)
+	tm := tx.NewSQLXTransactionManager(env.SQLXDB, env.Logger)
 	permService := permissionUC.NewPermissionUseCase(env.Enforcer, env.Logger, rRepo, uRepoData, aRepo, nil)
 	roleService := roleUC.NewRoleUseCase(env.Logger, tm, rRepo, permService)
 

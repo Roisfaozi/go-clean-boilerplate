@@ -11,8 +11,8 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/storage"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/tx"
 	"github.com/go-playground/validator/v10"
+	"github.com/jmoiron/sqlx"
 	"github.com/sirupsen/logrus"
-	"gorm.io/gorm"
 )
 
 type UserModule struct {
@@ -22,7 +22,7 @@ type UserModule struct {
 }
 
 func NewUserModule(
-	db *gorm.DB,
+	db *sqlx.DB,
 	log *logrus.Logger,
 	validator *validator.Validate,
 	tm tx.WithTransactionManager,

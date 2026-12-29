@@ -12,6 +12,7 @@ type TokenRepository interface {
 	StoreToken(ctx context.Context, session *model.Auth) error
 	GetToken(ctx context.Context, userID, sessionID string) (*model.Auth, error)
 	DeleteToken(ctx context.Context, userID, sessionID string) error
+	RotateSession(ctx context.Context, userID, oldSessionID, expectedRefreshHash string, newSession *model.Auth) error
 	GetUserSessions(ctx context.Context, userID string) ([]*model.Auth, error)
 	CountActiveSessions(ctx context.Context, userID string) (int, error)
 	RevokeAllSessions(ctx context.Context, userID string) error

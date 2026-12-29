@@ -1,12 +1,10 @@
 package entity
 
-import "time"
-
 type PasswordResetToken struct {
-	Email     string    `gorm:"primaryKey;column:email"`
-	Token     string    `gorm:"column:token;index"`
-	ExpiresAt time.Time `gorm:"column:expires_at"`
-	CreatedAt time.Time `gorm:"column:created_at;autoCreateTime"`
+	Email     string `db:"email"`
+	Token     string `db:"token"`
+	ExpiresAt int64  `db:"expires_at"`
+	CreatedAt int64  `db:"created_at"`
 }
 
 func (PasswordResetToken) TableName() string {

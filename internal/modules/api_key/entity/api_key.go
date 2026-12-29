@@ -1,24 +1,18 @@
 package entity
 
-import (
-	"time"
-
-	"gorm.io/gorm"
-)
-
 type ApiKey struct {
-	ID             string         `gorm:"type:varchar(36);primaryKey"`
-	Name           string         `gorm:"type:varchar(255);not null"`
-	KeyHash        string         `gorm:"type:varchar(255);not null;uniqueIndex"`
-	OrganizationID string         `gorm:"type:varchar(36);not null;index"`
-	UserID         string         `gorm:"type:varchar(36);not null;index"`
-	Scopes         string         `gorm:"type:text"`
-	ExpiresAt      *time.Time     `gorm:"type:timestamp"`
-	LastUsedAt     *time.Time     `gorm:"type:timestamp"`
-	IsActive       bool           `gorm:"type:boolean;default:true"`
-	CreatedAt      time.Time      `gorm:"type:timestamp;default:CURRENT_TIMESTAMP"`
-	UpdatedAt      time.Time      `gorm:"type:timestamp;default:CURRENT_TIMESTAMP"`
-	DeletedAt      gorm.DeletedAt `gorm:"index"`
+	ID             string `db:"id"`
+	Name           string `db:"name"`
+	KeyHash        string `db:"key_hash"`
+	OrganizationID string `db:"organization_id"`
+	UserID         string `db:"user_id"`
+	Scopes         string `db:"scopes"`
+	ExpiresAt      *int64 `db:"expires_at"`
+	LastUsedAt     *int64 `db:"last_used_at"`
+	IsActive       bool   `db:"is_active"`
+	CreatedAt      int64  `db:"created_at"`
+	UpdatedAt      int64  `db:"updated_at"`
+	DeletedAt      int64  `db:"deleted_at"`
 }
 
 func (ApiKey) TableName() string {

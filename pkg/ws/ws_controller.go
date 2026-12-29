@@ -1,13 +1,13 @@
 package ws
 
 import (
-	"context"
 	"net/http"
 	"time"
 
 	userRepo "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/user/repository"
+	"github.com/Roisfaozi/go-clean-boilerplate/pkg/authcontext"
+	"github.com/Roisfaozi/go-clean-boilerplate/pkg/database"
 	_ "github.com/Roisfaozi/go-clean-boilerplate/pkg/response"
-	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/sirupsen/logrus"
 )
@@ -60,7 +60,7 @@ func NewWebSocketController(log *logrus.Logger, manager Manager, allowedOrigins 
 	}
 }
 
-// HandleWebSocket godoc
+// HandleWebSocketHTTP serves standard net/http WebSocket upgrade requests.
 // @Summary      WebSocket connection
 // @Description  Establishes a WebSocket connection for real-time updates and presence. Requires a one-time ticket obtained from `/auth/ticket`.
 // @Tags         realtime
@@ -68,8 +68,8 @@ func NewWebSocketController(log *logrus.Logger, manager Manager, allowedOrigins 
 // @Success      101  {string}  string "Switching Protocols"
 // @Failure      401  {object}  response.SwaggerErrorResponseWrapper "Unauthorized"
 // @Router       /ws [get]
-func (c *WebSocketController) HandleWebSocket(ctx *gin.Context) {
-	conn, err := c.upgrader.Upgrade(ctx.Writer, ctx.Request, nil)
+func (c *WebSocketController) HandleWebSocketHTTP(w http.ResponseWriter, r *http.Request) {
+	conn, err := c.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		c.log.Errorf("Failed to upgrade connection: %v", err)
 		return
@@ -82,22 +82,18 @@ func (c *WebSocketController) HandleWebSocket(ctx *gin.Context) {
 		MaxMessageSize: 512 * 1024,
 	}
 
-	userIDVal, exists := ctx.Get("user_id")
-	userID := ""
-	if exists && userIDVal != nil {
-		userID = userIDVal.(string)
-	}
-
-	orgIDVal, exists := ctx.Get("organization_id")
+	authUserID, _ := authcontext.UserIDFromContext(r.Context())
 	orgID := defaultOrgID
-	if exists && orgIDVal != nil && orgIDVal != "" {
-		orgID = orgIDVal.(string)
+	if deliveryOrgID, ok := r.Context().Value("organization_id").(string); ok && deliveryOrgID != "" {
+		orgID = deliveryOrgID
+	} else if dbOrgID := database.GetOrganizationID(r.Context()); dbOrgID != "" {
+		orgID = dbOrgID
 	}
+	userID := authUserID
 
-	// Fetch User Details for Presence
 	var userData *PresenceUser
 	if userID != "" && c.userRepo != nil {
-		user, err := c.userRepo.FindByID(context.Background(), userID)
+		user, err := c.userRepo.FindByID(r.Context(), userID)
 		if err == nil && user != nil {
 			role := defaultUserRole
 			if c.enforcer != nil {
@@ -117,7 +113,6 @@ func (c *WebSocketController) HandleWebSocket(ctx *gin.Context) {
 	}
 
 	client := NewWebsocketClient(conn, c.manager, c.log, config, userID, orgID, userData)
-
 	c.manager.RegisterClient(client)
 
 	go client.WritePump()

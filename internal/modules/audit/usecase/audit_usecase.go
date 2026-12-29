@@ -55,7 +55,9 @@ func (uc *auditUseCase) LogActivity(ctx context.Context, req model.CreateAuditLo
 	newValJSON, _ := json.Marshal(req.NewValues)
 
 	// Check if we are inside a transaction
-	if _, ok := tx.DBFromContext(ctx); ok {
+	_, inTransaction := tx.DBTXFromContext(ctx)
+
+	if inTransaction {
 		// TRANSACTIONAL PATH: Write to Outbox
 		outbox := &entity.AuditOutbox{
 			UserID:    req.UserID,

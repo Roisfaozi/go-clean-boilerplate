@@ -9,6 +9,69 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+type scheduledTaskSpec struct {
+	cronspec  string
+	taskType  string
+	uniqueTTL time.Duration
+	buildTask func() (*asynq.Task, error)
+}
+
+func (sp scheduledTaskSpec) options() []asynq.Option {
+	if sp.uniqueTTL > 0 {
+		return []asynq.Option{asynq.Unique(sp.uniqueTTL)}
+	}
+	return nil
+}
+
+func scheduledTaskSpecs() []scheduledTaskSpec {
+	return []scheduledTaskSpec{
+		{
+			// 1. Cleanup Expired Reset Tokens (every 6 hours)
+			cronspec:  cleanupScheduleEvery6h,
+			taskType:  tasks.TypeCleanupExpiredTokens,
+			uniqueTTL: cleanupExpiredTokensUniqueTTL,
+			buildTask: func() (*asynq.Task, error) {
+				return asynq.NewTask(tasks.TypeCleanupExpiredTokens, nil), nil
+			},
+		},
+		{
+			// 2. Hard Delete Soft-Deleted Entities (daily at 03:00 AM, 30-day retention)
+			cronspec:  cleanupScheduleDaily3am,
+			taskType:  tasks.TypeCleanupSoftDeletedEntities,
+			uniqueTTL: cleanupSoftDeletedUniqueTTL,
+			buildTask: func() (*asynq.Task, error) {
+				payload, err := json.Marshal(tasks.CleanupSoftDeletedEntitiesPayload{RetentionDays: 30})
+				if err != nil {
+					return nil, err
+				}
+				return asynq.NewTask(tasks.TypeCleanupSoftDeletedEntities, payload), nil
+			},
+		},
+		{
+			// 3. Prune Old Audit Logs (weekly Sunday at 04:00 AM, 180-day retention)
+			cronspec:  pruneAuditScheduleWeekly4am,
+			taskType:  tasks.TypePruneAuditLogs,
+			uniqueTTL: pruneAuditLogsUniqueTTL,
+			buildTask: func() (*asynq.Task, error) {
+				payload, err := json.Marshal(tasks.PruneAuditLogsPayload{RetentionDays: 180})
+				if err != nil {
+					return nil, err
+				}
+				return asynq.NewTask(tasks.TypePruneAuditLogs, payload), nil
+			},
+		},
+		{
+			// 4. Audit Outbox Sync (every 5 seconds)
+			cronspec:  outboxSyncScheduleEvery5s,
+			taskType:  tasks.TypeAuditOutboxSync,
+			uniqueTTL: outboxSyncUniqueTTL,
+			buildTask: func() (*asynq.Task, error) {
+				return tasks.NewAuditOutboxSyncTask(), nil
+			},
+		},
+	}
+}
+
 type Scheduler struct {
 	scheduler *asynq.Scheduler
 	logger    *logrus.Logger
@@ -31,34 +94,18 @@ func NewScheduler(redisOpt asynq.RedisClientOpt, logger *logrus.Logger) *Schedul
 	}
 }
 
-// RegisterScheduledTasks registers all periodic tasks
+// RegisterScheduledTasks registers all periodic tasks with asynq.Unique deduplication
+// so overlapping instances (e.g. during blue-green rollout) enqueue at most one task per window.
 func (s *Scheduler) RegisterScheduledTasks() {
-	// 1. Cleanup Expired Reset Tokens
-	// Run every 6 hours
-	if _, err := s.scheduler.Register(cleanupScheduleEvery6h, asynq.NewTask(tasks.TypeCleanupExpiredTokens, nil)); err != nil {
-		s.logger.Errorf("Failed to register task %s: %v", tasks.TypeCleanupExpiredTokens, err)
-	}
-
-	// 2. Hard Delete Soft-Deleted Entities (Users)
-	// Run daily at 03:00 AM
-	// Retention: 30 days
-	payloadUser, _ := json.Marshal(tasks.CleanupSoftDeletedEntitiesPayload{RetentionDays: 30})
-	if _, err := s.scheduler.Register(cleanupScheduleDaily3am, asynq.NewTask(tasks.TypeCleanupSoftDeletedEntities, payloadUser)); err != nil {
-		s.logger.Errorf("Failed to register task %s: %v", tasks.TypeCleanupSoftDeletedEntities, err)
-	}
-
-	// 3. Prune Old Audit Logs
-	// Run weekly (Sunday at 04:00 AM)
-	// Retention: 180 days (6 months)
-	payloadAudit, _ := json.Marshal(tasks.PruneAuditLogsPayload{RetentionDays: 180})
-	if _, err := s.scheduler.Register(pruneAuditScheduleWeekly4am, asynq.NewTask(tasks.TypePruneAuditLogs, payloadAudit)); err != nil {
-		s.logger.Errorf("Failed to register task %s: %v", tasks.TypePruneAuditLogs, err)
-	}
-
-	// 4. Audit Outbox Sync
-	// Run every 5 seconds (Reduced from 30s for better dev/test feedback)
-	if _, err := s.scheduler.Register(outboxSyncScheduleEvery5s, tasks.NewAuditOutboxSyncTask()); err != nil {
-		s.logger.Errorf("Failed to register task %s: %v", tasks.TypeAuditOutboxSync, err)
+	for _, spec := range scheduledTaskSpecs() {
+		task, err := spec.buildTask()
+		if err != nil {
+			s.logger.Errorf("Failed to build task %s: %v", spec.taskType, err)
+			continue
+		}
+		if _, err := s.scheduler.Register(spec.cronspec, task, spec.options()...); err != nil {
+			s.logger.Errorf("Failed to register task %s: %v", spec.taskType, err)
+		}
 	}
 
 	s.logger.Info("Scheduled tasks registered successfully")

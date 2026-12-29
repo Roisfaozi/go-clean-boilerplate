@@ -18,7 +18,7 @@ import (
 )
 
 func setupAccessIntegration(env *setup.TestEnvironment) usecase.IAccessUseCase {
-	repo := repository.NewAccessRepository(env.DB, env.Logger)
+	repo := repository.NewAccessRepository(env.SQLXDB, env.Logger)
 	return usecase.NewAccessUseCase(repo, env.Logger)
 }
 
@@ -65,6 +65,10 @@ func TestAccessIntegration_DeleteAccessRight_Success(t *testing.T) {
 
 	err = uc.DeleteAccessRight(context.Background(), ar.ID)
 	assert.NoError(t, err)
+
+	// Repeat delete is an idempotent no-op success
+	err = uc.DeleteAccessRight(context.Background(), ar.ID)
+	assert.NoError(t, err)
 }
 
 func TestAccessIntegration_DeleteAccessRight_Fail_NotFound(t *testing.T) {
@@ -73,7 +77,7 @@ func TestAccessIntegration_DeleteAccessRight_Fail_NotFound(t *testing.T) {
 
 	uc := setupAccessIntegration(env)
 	err := uc.DeleteAccessRight(context.Background(), "ghost-id")
-	assert.Error(t, err)
+	assert.NoError(t, err)
 }
 
 func TestAccessIntegration_CreateEndpoint_LinkToAccessRight(t *testing.T) {
@@ -208,5 +212,5 @@ func TestAccessIntegration_UnlinkEndpointFromAccessRight_Negative_NonExistent(t 
 	uc := setupAccessIntegration(env)
 
 	err := uc.UnlinkEndpointFromAccessRight(context.Background(), model.LinkEndpointRequest{AccessRightID: "non-existent", EndpointID: "non-existent"})
-	require.NoError(t, err) // GORM handles non-existent gracefully when unlinking
+	require.NoError(t, err) // Unlinking non-existent association is a no-op
 }

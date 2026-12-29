@@ -2,21 +2,22 @@ package http
 
 import (
 	"context"
-	"errors"
-	"github.com/Roisfaozi/go-clean-boilerplate/pkg/exception"
+	"net/http"
 
+	"github.com/Roisfaozi/go-clean-boilerplate/internal/delivery"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/permission/model"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/permission/usecase"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/authcontext"
+	"github.com/Roisfaozi/go-clean-boilerplate/pkg/database"
+	"github.com/Roisfaozi/go-clean-boilerplate/pkg/exception"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/response"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/validation"
-	"github.com/gin-gonic/gin"
 	"github.com/go-playground/validator/v10"
 	"github.com/sirupsen/logrus"
 )
 
-func respondPermissionNoop(c *gin.Context, message string) {
-	response.Success(c, gin.H{"changed": false, "message": message})
+func respondPermissionNoopHTTP(w http.ResponseWriter, message string) {
+	response.WriteSuccess(w, http.StatusOK, map[string]any{"changed": false, "message": message})
 }
 
 type PermissionController struct {
@@ -33,14 +34,15 @@ func NewPermissionController(useCase usecase.IPermissionUseCase, log *logrus.Log
 	}
 }
 
-// resolveDomain ensures that a tenant can only operate within their own organization.
+// resolveDomainHTTP ensures that a tenant can only operate within their own organization.
 // If an organization_id is present in the context, it overrides the requested domain.
-func resolveDomain(c *gin.Context, requestedDomain string) string {
-	orgID, exists := c.Get("organization_id")
-	if exists && orgID != nil {
-		if idStr, ok := orgID.(string); ok && idStr != "" {
-			return idStr
-		}
+func resolveDomainHTTP(r *http.Request, requestedDomain string) string {
+	orgID, ok := delivery.GetContextString(r.Context(), delivery.OrganizationIDKey)
+	if !ok || orgID == "" {
+		orgID = database.GetOrganizationID(r.Context())
+	}
+	if orgID != "" {
+		return orgID
 	}
 	if requestedDomain == "" {
 		return "global"
@@ -48,21 +50,17 @@ func resolveDomain(c *gin.Context, requestedDomain string) string {
 	return requestedDomain
 }
 
-// actorContext derives the authenticated actor from the request context and
+// actorContextHTTP derives the authenticated actor from the request context and
 // propagates it into the usecase context so privilege guards can evaluate it.
-func actorContext(c *gin.Context) (context.Context, bool) {
-	actorVal, exists := c.Get("user_id")
-	if !exists || actorVal == nil {
-		return nil, false
-	}
-	actorID, ok := actorVal.(string)
+func actorContextHTTP(r *http.Request) (context.Context, bool) {
+	actorID, ok := delivery.GetContextString(r.Context(), delivery.UserIDKey)
 	if !ok || actorID == "" {
 		return nil, false
 	}
-	return authcontext.WithUserID(c.Request.Context(), actorID), true
+	return authcontext.WithUserID(r.Context(), actorID), true
 }
 
-// AssignRole godoc
+// HTTPAssignRole godoc
 // @Summary      Assign role to user
 // @Description  Assigns a role to a specified user (Casbin). Defaults to 'global' domain.
 // @Tags         permissions
@@ -78,35 +76,30 @@ func actorContext(c *gin.Context) (context.Context, bool) {
 // @Failure      422  {object}  response.SwaggerErrorResponseWrapper "Validation Error"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions/assign-role [post]
-func (h *PermissionController) AssignRole(c *gin.Context) {
+func (h *PermissionController) HTTPAssignRole(w http.ResponseWriter, r *http.Request) {
 	var req model.AssignRoleRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, exception.ErrBadRequest, "invalid request body")
+	if err := response.DecodeJSON(r, &req, 1024*1024); err != nil {
+		response.WriteHTTPError(w, exception.ErrBadRequest, "invalid request body")
 		return
 	}
-
 	if err := h.validate.Struct(req); err != nil {
-		msg := validation.FormatValidationErrors(err)
-		response.ValidationError(c, errors.New("validation failed"), msg)
+		response.WriteHTTPError(w, exception.ErrValidationError, validation.FormatValidationErrors(err))
 		return
 	}
-
-	ctx, ok := actorContext(c)
+	ctx, ok := actorContextHTTP(r)
 	if !ok {
-		response.Unauthorized(c, errors.New("missing user id"), "user not authenticated")
+		response.WriteHTTPError(w, exception.ErrUnauthorized, "user not authenticated")
 		return
 	}
-
-	err := h.useCase.AssignRoleToUser(ctx, req.UserID, req.Role, resolveDomain(c, req.Domain))
+	err := h.useCase.AssignRoleToUser(ctx, req.UserID, req.Role, resolveDomainHTTP(r, req.Domain))
 	if err != nil {
-		response.HandleError(c, err, "failed to assign role")
+		response.WriteHTTPError(w, err, "failed to assign role")
 		return
 	}
-
-	response.Success(c, gin.H{"message": "role assigned successfully"})
+	response.WriteSuccess(w, http.StatusOK, map[string]string{"message": "role assigned successfully"})
 }
 
-// RevokeRole godoc
+// HTTPRevokeRole godoc
 // @Summary      Revoke role from user
 // @Description  Revokes a role from a specified user (Casbin). Defaults to 'global' domain.
 // @Tags         permissions
@@ -120,33 +113,29 @@ func (h *PermissionController) AssignRole(c *gin.Context) {
 // @Failure      422  {object}  response.SwaggerErrorResponseWrapper "Validation Error"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions/revoke-role [delete]
-func (h *PermissionController) RevokeRole(c *gin.Context) {
-	var req model.AssignRoleRequest // Same request structure as Assign
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, exception.ErrBadRequest, "invalid request body")
+func (h *PermissionController) HTTPRevokeRole(w http.ResponseWriter, r *http.Request) {
+	var req model.AssignRoleRequest
+	if err := response.DecodeJSON(r, &req, 1024*1024); err != nil {
+		response.WriteHTTPError(w, exception.ErrBadRequest, "invalid request body")
 		return
 	}
-
 	if err := h.validate.Struct(req); err != nil {
-		msg := validation.FormatValidationErrors(err)
-		response.ValidationError(c, errors.New("validation failed"), msg)
+		response.WriteHTTPError(w, exception.ErrValidationError, validation.FormatValidationErrors(err))
 		return
 	}
-
-	err := h.useCase.RevokeRoleFromUser(c.Request.Context(), req.UserID, req.Role, resolveDomain(c, req.Domain))
+	err := h.useCase.RevokeRoleFromUser(r.Context(), req.UserID, req.Role, resolveDomainHTTP(r, req.Domain))
 	if err != nil {
 		if message, ok := usecase.IsNoopError(err); ok {
-			respondPermissionNoop(c, message)
+			respondPermissionNoopHTTP(w, message)
 			return
 		}
-		response.HandleError(c, err, "failed to revoke role")
+		response.WriteHTTPError(w, err, "failed to revoke role")
 		return
 	}
-
-	response.Success(c, gin.H{"message": "role revoked successfully"})
+	response.WriteSuccess(w, http.StatusOK, map[string]string{"message": "role revoked successfully"})
 }
 
-// GrantPermission godoc
+// HTTPGrantPermission godoc
 // @Summary      Grant permission to role
 // @Description  Grants a permission (path + method) to a role (Casbin). Defaults to 'global' domain.
 // @Tags         permissions
@@ -160,39 +149,34 @@ func (h *PermissionController) RevokeRole(c *gin.Context) {
 // @Failure      422  {object}  response.SwaggerErrorResponseWrapper "Validation Error"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions/grant [post]
-func (h *PermissionController) GrantPermission(c *gin.Context) {
+func (h *PermissionController) HTTPGrantPermission(w http.ResponseWriter, r *http.Request) {
 	var req model.GrantPermissionRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, exception.ErrBadRequest, "invalid request body")
+	if err := response.DecodeJSON(r, &req, 1024*1024); err != nil {
+		response.WriteHTTPError(w, exception.ErrBadRequest, "invalid request body")
 		return
 	}
-
 	if err := h.validate.Struct(req); err != nil {
-		msg := validation.FormatValidationErrors(err)
-		response.ValidationError(c, errors.New("validation failed"), msg)
+		response.WriteHTTPError(w, exception.ErrValidationError, validation.FormatValidationErrors(err))
 		return
 	}
-
-	ctx, ok := actorContext(c)
+	ctx, ok := actorContextHTTP(r)
 	if !ok {
-		response.Unauthorized(c, errors.New("missing user id"), "user not authenticated")
+		response.WriteHTTPError(w, exception.ErrUnauthorized, "user not authenticated")
 		return
 	}
-
-	err := h.useCase.GrantPermissionToRole(ctx, req.Role, req.Path, req.Method, resolveDomain(c, req.Domain))
+	err := h.useCase.GrantPermissionToRole(ctx, req.Role, req.Path, req.Method, resolveDomainHTTP(r, req.Domain))
 	if err != nil {
 		if message, ok := usecase.IsNoopError(err); ok {
-			respondPermissionNoop(c, message)
+			respondPermissionNoopHTTP(w, message)
 			return
 		}
-		response.HandleError(c, err, "failed to grant permission")
+		response.WriteHTTPError(w, err, "failed to grant permission")
 		return
 	}
-
-	response.Created(c, gin.H{"message": "permission granted successfully"})
+	response.WriteSuccess(w, http.StatusCreated, map[string]string{"message": "permission granted successfully"})
 }
 
-// GetAllPermissions godoc
+// HTTPGetAllPermissions godoc
 // @Summary      Get all permissions
 // @Description  Retrieves all Casbin policies.
 // @Tags         permissions
@@ -202,17 +186,16 @@ func (h *PermissionController) GrantPermission(c *gin.Context) {
 // @Failure      401  {object}  response.SwaggerErrorResponseWrapper "Unauthorized"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions [get]
-func (h *PermissionController) GetAllPermissions(c *gin.Context) {
-	permissions, err := h.useCase.GetAllPermissions(c.Request.Context())
+func (h *PermissionController) HTTPGetAllPermissions(w http.ResponseWriter, r *http.Request) {
+	permissions, err := h.useCase.GetAllPermissions(r.Context())
 	if err != nil {
-		response.HandleError(c, err, "failed to get all permissions")
+		response.WriteHTTPError(w, err, "failed to get all permissions")
 		return
 	}
-
-	response.Success(c, filterPoliciesByDomain(c, permissions, resolveDomain(c, "")))
+	response.WriteSuccess(w, http.StatusOK, filterPoliciesByDomainHTTP(r, permissions, resolveDomainHTTP(r, "")))
 }
 
-// GetPermissionsForRole godoc
+// HTTPGetPermissionsForRole godoc
 // @Summary      Get permissions for role
 // @Description  Retrieves all permissions assigned to a specific role.
 // @Tags         permissions
@@ -224,23 +207,21 @@ func (h *PermissionController) GetAllPermissions(c *gin.Context) {
 // @Failure      401  {object}  response.SwaggerErrorResponseWrapper "Unauthorized"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions/{role} [get]
-func (h *PermissionController) GetPermissionsForRole(c *gin.Context) {
-	role := c.Param("role")
+func (h *PermissionController) HTTPGetPermissionsForRole(w http.ResponseWriter, r *http.Request) {
+	role := r.PathValue("role")
 	if role == "" {
-		response.BadRequest(c, nil, "role is required")
+		response.WriteHTTPError(w, exception.ErrBadRequest, "role is required")
 		return
 	}
-
-	permissions, err := h.useCase.GetPermissionsForRole(c.Request.Context(), role)
+	permissions, err := h.useCase.GetPermissionsForRole(r.Context(), role)
 	if err != nil {
-		response.HandleError(c, err, "failed to get permissions for role")
+		response.WriteHTTPError(w, err, "failed to get permissions for role")
 		return
 	}
-
-	response.Success(c, filterPoliciesByDomain(c, permissions, resolveDomain(c, "")))
+	response.WriteSuccess(w, http.StatusOK, filterPoliciesByDomainHTTP(r, permissions, resolveDomainHTTP(r, "")))
 }
 
-// GetUsersForRole godoc
+// HTTPGetUsersForRole godoc
 // @Summary      Get users for role
 // @Description  Retrieves all user IDs assigned to a specific role. Defaults to 'global' domain.
 // @Tags         permissions
@@ -253,52 +234,45 @@ func (h *PermissionController) GetPermissionsForRole(c *gin.Context) {
 // @Failure      401  {object}  response.SwaggerErrorResponseWrapper "Unauthorized"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions/roles/{role}/users [get]
-func (h *PermissionController) GetUsersForRole(c *gin.Context) {
-	role := c.Param("role")
+func (h *PermissionController) HTTPGetUsersForRole(w http.ResponseWriter, r *http.Request) {
+	role := r.PathValue("role")
 	if role == "" {
-		response.BadRequest(c, nil, "role is required")
+		response.WriteHTTPError(w, exception.ErrBadRequest, "role is required")
 		return
 	}
-
-	domain := resolveDomain(c, c.Query("domain"))
-
-	users, err := h.useCase.GetUsersForRole(c.Request.Context(), role, domain)
+	domain := resolveDomainHTTP(r, r.URL.Query().Get("domain"))
+	users, err := h.useCase.GetUsersForRole(r.Context(), role, domain)
 	if err != nil {
-		response.HandleError(c, err, "failed to get users for role")
+		response.WriteHTTPError(w, err, "failed to get users for role")
 		return
 	}
-
-	response.Success(c, users)
+	response.WriteSuccess(w, http.StatusOK, users)
 }
 
-func filterPoliciesByDomain(c *gin.Context, policies [][]string, domain string) [][]string {
-	userRole, _ := c.Get("user_role")
+func filterPoliciesByDomainHTTP(r *http.Request, policies [][]string, domain string) [][]string {
+	userRole, _ := delivery.GetContextString(r.Context(), delivery.RoleKey)
 	isSuperAdmin := userRole == "role:superadmin"
-
 	if (domain == "" || domain == "global") && isSuperAdmin {
 		return policies
 	}
-
 	targetDomain := domain
 	if targetDomain == "" || targetDomain == "global" {
-		if orgID, ok := c.Get("organization_id"); ok {
-			if idStr, isStr := orgID.(string); isStr && idStr != "" {
-				targetDomain = idStr
-			}
+		if orgID, ok := delivery.GetContextString(r.Context(), delivery.OrganizationIDKey); ok && orgID != "" {
+			targetDomain = orgID
+		} else if orgID := database.GetOrganizationID(r.Context()); orgID != "" {
+			targetDomain = orgID
 		}
 	}
-
 	filtered := make([][]string, 0, len(policies))
 	for _, policy := range policies {
 		if len(policy) > 1 && policy[1] == targetDomain {
 			filtered = append(filtered, policy)
 		}
 	}
-
 	return filtered
 }
 
-// UpdatePermission godoc
+// HTTPUpdatePermission godoc
 // @Summary      Update permission
 // @Description  Updates an existing Casbin policy.
 // @Tags         permissions
@@ -312,29 +286,25 @@ func filterPoliciesByDomain(c *gin.Context, policies [][]string, domain string) 
 // @Failure      422  {object}  response.SwaggerErrorResponseWrapper "Validation Error"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions [put]
-func (h *PermissionController) UpdatePermission(c *gin.Context) {
+func (h *PermissionController) HTTPUpdatePermission(w http.ResponseWriter, r *http.Request) {
 	var req model.UpdatePermissionRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, exception.ErrBadRequest, "invalid request body")
+	if err := response.DecodeJSON(r, &req, 1024*1024); err != nil {
+		response.WriteHTTPError(w, exception.ErrBadRequest, "invalid request body")
 		return
 	}
-
 	if err := h.validate.Struct(req); err != nil {
-		msg := validation.FormatValidationErrors(err)
-		response.ValidationError(c, errors.New("validation failed"), msg)
+		response.WriteHTTPError(w, exception.ErrValidationError, validation.FormatValidationErrors(err))
 		return
 	}
-
-	_, err := h.useCase.UpdatePermission(c.Request.Context(), req.OldPermission, req.NewPermission)
+	_, err := h.useCase.UpdatePermission(r.Context(), req.OldPermission, req.NewPermission)
 	if err != nil {
-		response.HandleError(c, err, "failed to update permission")
+		response.WriteHTTPError(w, err, "failed to update permission")
 		return
 	}
-
-	response.Success(c, gin.H{"message": "permission updated successfully"})
+	response.WriteSuccess(w, http.StatusOK, map[string]string{"message": "permission updated successfully"})
 }
 
-// RevokePermission godoc
+// HTTPRevokePermission godoc
 // @Summary      Revoke permission from role
 // @Description  Revokes a permission (path + method) from a role (Casbin). Defaults to 'global' domain.
 // @Tags         permissions
@@ -348,33 +318,29 @@ func (h *PermissionController) UpdatePermission(c *gin.Context) {
 // @Failure      422  {object}  response.SwaggerErrorResponseWrapper "Validation Error"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions/revoke [delete]
-func (h *PermissionController) RevokePermission(c *gin.Context) {
+func (h *PermissionController) HTTPRevokePermission(w http.ResponseWriter, r *http.Request) {
 	var req model.GrantPermissionRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, exception.ErrBadRequest, "invalid request body")
+	if err := response.DecodeJSON(r, &req, 1024*1024); err != nil {
+		response.WriteHTTPError(w, exception.ErrBadRequest, "invalid request body")
 		return
 	}
-
 	if err := h.validate.Struct(req); err != nil {
-		msg := validation.FormatValidationErrors(err)
-		response.ValidationError(c, errors.New("validation failed"), msg)
+		response.WriteHTTPError(w, exception.ErrValidationError, validation.FormatValidationErrors(err))
 		return
 	}
-
-	err := h.useCase.RevokePermissionFromRole(c.Request.Context(), req.Role, req.Path, req.Method, resolveDomain(c, req.Domain))
+	err := h.useCase.RevokePermissionFromRole(r.Context(), req.Role, req.Path, req.Method, resolveDomainHTTP(r, req.Domain))
 	if err != nil {
 		if message, ok := usecase.IsNoopError(err); ok {
-			respondPermissionNoop(c, message)
+			respondPermissionNoopHTTP(w, message)
 			return
 		}
-		response.HandleError(c, err, "failed to revoke permission")
+		response.WriteHTTPError(w, err, "failed to revoke permission")
 		return
 	}
-
-	response.Success(c, gin.H{"message": "permission revoked successfully"})
+	response.WriteSuccess(w, http.StatusOK, map[string]string{"message": "permission revoked successfully"})
 }
 
-// AddRoleInheritance godoc
+// HTTPAddRoleInheritance godoc
 // @Summary      Add role inheritance
 // @Description  Creates a parent-child relationship between two roles. Defaults to 'global' domain.
 // @Tags         permissions
@@ -388,35 +354,30 @@ func (h *PermissionController) RevokePermission(c *gin.Context) {
 // @Failure      422  {object}  response.SwaggerErrorResponseWrapper "Validation Error"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions/inheritance [post]
-func (h *PermissionController) AddRoleInheritance(c *gin.Context) {
+func (h *PermissionController) HTTPAddRoleInheritance(w http.ResponseWriter, r *http.Request) {
 	var req model.RoleInheritanceRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, exception.ErrBadRequest, "invalid request body")
+	if err := response.DecodeJSON(r, &req, 1024*1024); err != nil {
+		response.WriteHTTPError(w, exception.ErrBadRequest, "invalid request body")
 		return
 	}
-
 	if err := h.validate.Struct(req); err != nil {
-		msg := validation.FormatValidationErrors(err)
-		response.ValidationError(c, errors.New("validation failed"), msg)
+		response.WriteHTTPError(w, exception.ErrValidationError, validation.FormatValidationErrors(err))
 		return
 	}
-
-	ctx, ok := actorContext(c)
+	ctx, ok := actorContextHTTP(r)
 	if !ok {
-		response.Unauthorized(c, errors.New("missing user id"), "user not authenticated")
+		response.WriteHTTPError(w, exception.ErrUnauthorized, "user not authenticated")
 		return
 	}
-
-	err := h.useCase.AddParentRole(ctx, req.ChildRole, req.ParentRole, resolveDomain(c, req.Domain))
+	err := h.useCase.AddParentRole(ctx, req.ChildRole, req.ParentRole, resolveDomainHTTP(r, req.Domain))
 	if err != nil {
-		response.HandleError(c, err, "failed to add role inheritance")
+		response.WriteHTTPError(w, err, "failed to add role inheritance")
 		return
 	}
-
-	response.Success(c, gin.H{"message": "role inheritance added successfully"})
+	response.WriteSuccess(w, http.StatusOK, map[string]string{"message": "role inheritance added successfully"})
 }
 
-// RemoveRoleInheritance godoc
+// HTTPRemoveRoleInheritance godoc
 // @Summary      Remove role inheritance
 // @Description  Removes a parent-child relationship between two roles. Defaults to 'global' domain.
 // @Tags         permissions
@@ -430,34 +391,29 @@ func (h *PermissionController) AddRoleInheritance(c *gin.Context) {
 // @Failure      422  {object}  response.SwaggerErrorResponseWrapper "Validation Error"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions/inheritance [delete]
-func (h *PermissionController) RemoveRoleInheritance(c *gin.Context) {
+func (h *PermissionController) HTTPRemoveRoleInheritance(w http.ResponseWriter, r *http.Request) {
 	var req model.RoleInheritanceRequest
-
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, exception.ErrBadRequest, "invalid request body")
+	if err := response.DecodeJSON(r, &req, 1024*1024); err != nil {
+		response.WriteHTTPError(w, exception.ErrBadRequest, "invalid request body")
 		return
 	}
-
 	if err := h.validate.Struct(req); err != nil {
-		msg := validation.FormatValidationErrors(err)
-		response.ValidationError(c, errors.New("validation failed"), msg)
+		response.WriteHTTPError(w, exception.ErrValidationError, validation.FormatValidationErrors(err))
 		return
 	}
-
-	err := h.useCase.RemoveParentRole(c.Request.Context(), req.ChildRole, req.ParentRole, resolveDomain(c, req.Domain))
+	err := h.useCase.RemoveParentRole(r.Context(), req.ChildRole, req.ParentRole, resolveDomainHTTP(r, req.Domain))
 	if err != nil {
 		if message, ok := usecase.IsNoopError(err); ok {
-			respondPermissionNoop(c, message)
+			respondPermissionNoopHTTP(w, message)
 			return
 		}
-		response.HandleError(c, err, "failed to remove role inheritance")
+		response.WriteHTTPError(w, err, "failed to remove role inheritance")
 		return
 	}
-
-	response.Success(c, gin.H{"message": "role inheritance removed successfully"})
+	response.WriteSuccess(w, http.StatusOK, map[string]string{"message": "role inheritance removed successfully"})
 }
 
-// GetParentRoles godoc
+// HTTPGetParentRoles godoc
 // @Summary      Get parent roles
 // @Description  Retrieves all parent roles for a given role. Defaults to 'global' domain.
 // @Tags         permissions
@@ -470,25 +426,22 @@ func (h *PermissionController) RemoveRoleInheritance(c *gin.Context) {
 // @Failure      401  {object}  response.SwaggerErrorResponseWrapper "Unauthorized"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions/{role}/parents [get]
-func (h *PermissionController) GetParentRoles(c *gin.Context) {
-	role := c.Param("role")
+func (h *PermissionController) HTTPGetParentRoles(w http.ResponseWriter, r *http.Request) {
+	role := r.PathValue("role")
 	if role == "" {
-		response.BadRequest(c, nil, "role is required")
+		response.WriteHTTPError(w, exception.ErrBadRequest, "role is required")
 		return
 	}
-
-	domain := resolveDomain(c, c.Query("domain"))
-
-	parents, err := h.useCase.GetParentRoles(c.Request.Context(), role, domain)
+	domain := resolveDomainHTTP(r, r.URL.Query().Get("domain"))
+	parents, err := h.useCase.GetParentRoles(r.Context(), role, domain)
 	if err != nil {
-		response.HandleError(c, err, "failed to get parent roles")
+		response.WriteHTTPError(w, err, "failed to get parent roles")
 		return
 	}
-
-	response.Success(c, parents)
+	response.WriteSuccess(w, http.StatusOK, parents)
 }
 
-// BatchCheck godoc
+// HTTPBatchCheck godoc
 // @Summary      Batch check permissions
 // @Description  Checks multiple permissions for the current user in a single request.
 // @Tags         permissions
@@ -502,35 +455,30 @@ func (h *PermissionController) GetParentRoles(c *gin.Context) {
 // @Failure      422  {object}  response.SwaggerErrorResponseWrapper "Validation Error"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions/check-batch [post]
-func (h *PermissionController) BatchCheck(c *gin.Context) {
+func (h *PermissionController) HTTPBatchCheck(w http.ResponseWriter, r *http.Request) {
 	var req model.BatchPermissionCheckRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, exception.ErrBadRequest, "invalid request body")
+	if err := response.DecodeJSON(r, &req, 1024*1024); err != nil {
+		response.WriteHTTPError(w, exception.ErrBadRequest, "invalid request body")
 		return
 	}
-
 	if err := h.validate.Struct(req); err != nil {
-		msg := validation.FormatValidationErrors(err)
-		response.ValidationError(c, errors.New("validation failed"), msg)
+		response.WriteHTTPError(w, exception.ErrValidationError, validation.FormatValidationErrors(err))
 		return
 	}
-
-	userID, exists := c.Get("user_id")
-	if !exists {
-		response.Unauthorized(c, errors.New("missing user id"), "user not authenticated")
+	userID, ok := delivery.GetContextString(r.Context(), delivery.UserIDKey)
+	if !ok || userID == "" {
+		response.WriteHTTPError(w, exception.ErrUnauthorized, "user not authenticated")
 		return
 	}
-
-	results, err := h.useCase.BatchCheckPermission(c.Request.Context(), userID.(string), req.Items)
+	results, err := h.useCase.BatchCheckPermission(r.Context(), userID, req.Items)
 	if err != nil {
-		response.HandleError(c, err, "failed to batch check permissions")
+		response.WriteHTTPError(w, err, "failed to batch check permissions")
 		return
 	}
-
-	response.Success(c, model.BatchPermissionCheckResponse{Results: results})
+	response.WriteSuccess(w, http.StatusOK, model.BatchPermissionCheckResponse{Results: results})
 }
 
-// GetResourceAggregation godoc
+// HTTPGetResourceAggregation godoc
 // @Summary      Get resource aggregation
 // @Description  Retrieves permissions aggregated by resource with CRUD mapping
 // @Tags         permissions
@@ -540,17 +488,16 @@ func (h *PermissionController) BatchCheck(c *gin.Context) {
 // @Failure      401  {object}  response.SwaggerErrorResponseWrapper "Unauthorized"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions/resources [get]
-func (h *PermissionController) GetResourceAggregation(c *gin.Context) {
-	result, err := h.useCase.GetResourceAggregation(c.Request.Context())
+func (h *PermissionController) HTTPGetResourceAggregation(w http.ResponseWriter, r *http.Request) {
+	result, err := h.useCase.GetResourceAggregation(r.Context())
 	if err != nil {
-		response.HandleError(c, err, "failed to get resource aggregation")
+		response.WriteHTTPError(w, err, "failed to get resource aggregation")
 		return
 	}
-
-	response.Success(c, result)
+	response.WriteSuccess(w, http.StatusOK, result)
 }
 
-// GetInheritanceTree godoc
+// HTTPGetInheritanceTree godoc
 // @Summary      Get role inheritance tree
 // @Description  Retrieves role hierarchy with inherited and effective permissions
 // @Tags         permissions
@@ -560,17 +507,16 @@ func (h *PermissionController) GetResourceAggregation(c *gin.Context) {
 // @Failure      401  {object}  response.SwaggerErrorResponseWrapper "Unauthorized"
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper "Internal server error"
 // @Router       /permissions/inheritance-tree [get]
-func (h *PermissionController) GetInheritanceTree(c *gin.Context) {
-	result, err := h.useCase.GetInheritanceTree(c.Request.Context())
+func (h *PermissionController) HTTPGetInheritanceTree(w http.ResponseWriter, r *http.Request) {
+	result, err := h.useCase.GetInheritanceTree(r.Context())
 	if err != nil {
-		response.HandleError(c, err, "failed to get inheritance tree")
+		response.WriteHTTPError(w, err, "failed to get inheritance tree")
 		return
 	}
-
-	response.Success(c, result)
+	response.WriteSuccess(w, http.StatusOK, result)
 }
 
-// GetRoleAccessRights godoc
+// HTTPGetRoleAccessRights godoc
 // @Summary      Get access rights assignment status for a role
 // @Description  Returns all access rights with is_assigned/is_partial flags for the given role
 // @Tags         permissions
@@ -582,20 +528,18 @@ func (h *PermissionController) GetInheritanceTree(c *gin.Context) {
 // @Failure      400  {object}  response.SwaggerErrorResponseWrapper
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper
 // @Router       /permissions/roles/{role}/access-rights [get]
-func (h *PermissionController) GetRoleAccessRights(c *gin.Context) {
-	role := c.Param("role")
-	domain := resolveDomain(c, c.Query("domain"))
-
-	result, err := h.useCase.GetRoleAccessRights(c.Request.Context(), role, domain)
+func (h *PermissionController) HTTPGetRoleAccessRights(w http.ResponseWriter, r *http.Request) {
+	role := r.PathValue("role")
+	domain := resolveDomainHTTP(r, r.URL.Query().Get("domain"))
+	result, err := h.useCase.GetRoleAccessRights(r.Context(), role, domain)
 	if err != nil {
-		response.HandleError(c, err, "failed to get role access rights")
+		response.WriteHTTPError(w, err, "failed to get role access rights")
 		return
 	}
-
-	response.Success(c, result)
+	response.WriteSuccess(w, http.StatusOK, result)
 }
 
-// AssignAccessRight godoc
+// HTTPAssignAccessRight godoc
 // @Summary      Bulk assign an access right to a role
 // @Description  Grants all endpoints of the given access right to the specified role
 // @Tags         permissions
@@ -608,38 +552,34 @@ func (h *PermissionController) GetRoleAccessRights(c *gin.Context) {
 // @Failure      404  {object}  response.SwaggerErrorResponseWrapper
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper
 // @Router       /permissions/assign-access-right [post]
-func (h *PermissionController) AssignAccessRight(c *gin.Context) {
+func (h *PermissionController) HTTPAssignAccessRight(w http.ResponseWriter, r *http.Request) {
 	var req model.AssignAccessRightRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, exception.ErrBadRequest, "invalid request body")
+	if err := response.DecodeJSON(r, &req, 1024*1024); err != nil {
+		response.WriteHTTPError(w, exception.ErrBadRequest, "invalid request body")
 		return
 	}
-
 	if err := h.validate.Struct(req); err != nil {
-		msg := validation.FormatValidationErrors(err)
-		response.ValidationError(c, errors.New("validation failed"), msg)
+		response.WriteHTTPError(w, exception.ErrValidationError, validation.FormatValidationErrors(err))
 		return
 	}
-
-	req.Domain = resolveDomain(c, req.Domain)
-	ctx, ok := actorContext(c)
+	req.Domain = resolveDomainHTTP(r, req.Domain)
+	ctx, ok := actorContextHTTP(r)
 	if !ok {
-		response.Unauthorized(c, errors.New("missing user id"), "user not authenticated")
+		response.WriteHTTPError(w, exception.ErrUnauthorized, "user not authenticated")
 		return
 	}
 	if err := h.useCase.AssignAccessRight(ctx, req); err != nil {
 		if message, ok := usecase.IsNoopError(err); ok {
-			respondPermissionNoop(c, message)
+			respondPermissionNoopHTTP(w, message)
 			return
 		}
-		response.HandleError(c, err, "failed to assign access right")
+		response.WriteHTTPError(w, err, "failed to assign access right")
 		return
 	}
-
-	response.Success(c, gin.H{"message": "access right assigned successfully"})
+	response.WriteSuccess(w, http.StatusOK, map[string]string{"message": "access right assigned successfully"})
 }
 
-// RevokeAccessRight godoc
+// HTTPRevokeAccessRight godoc
 // @Summary      Bulk revoke an access right from a role
 // @Description  Removes all endpoints of the given access right from the specified role
 // @Tags         permissions
@@ -652,28 +592,24 @@ func (h *PermissionController) AssignAccessRight(c *gin.Context) {
 // @Failure      404  {object}  response.SwaggerErrorResponseWrapper
 // @Failure      500  {object}  response.SwaggerErrorResponseWrapper
 // @Router       /permissions/revoke-access-right [delete]
-func (h *PermissionController) RevokeAccessRight(c *gin.Context) {
+func (h *PermissionController) HTTPRevokeAccessRight(w http.ResponseWriter, r *http.Request) {
 	var req model.AssignAccessRightRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, exception.ErrBadRequest, "invalid request body")
+	if err := response.DecodeJSON(r, &req, 1024*1024); err != nil {
+		response.WriteHTTPError(w, exception.ErrBadRequest, "invalid request body")
 		return
 	}
-
 	if err := h.validate.Struct(req); err != nil {
-		msg := validation.FormatValidationErrors(err)
-		response.ValidationError(c, errors.New("validation failed"), msg)
+		response.WriteHTTPError(w, exception.ErrValidationError, validation.FormatValidationErrors(err))
 		return
 	}
-
-	req.Domain = resolveDomain(c, req.Domain)
-	if err := h.useCase.RevokeAccessRight(c.Request.Context(), req); err != nil {
+	req.Domain = resolveDomainHTTP(r, req.Domain)
+	if err := h.useCase.RevokeAccessRight(r.Context(), req); err != nil {
 		if message, ok := usecase.IsNoopError(err); ok {
-			respondPermissionNoop(c, message)
+			respondPermissionNoopHTTP(w, message)
 			return
 		}
-		response.HandleError(c, err, "failed to revoke access right")
+		response.WriteHTTPError(w, err, "failed to revoke access right")
 		return
 	}
-
-	response.Success(c, gin.H{"message": "access right revoked successfully"})
+	response.WriteSuccess(w, http.StatusOK, map[string]string{"message": "access right revoked successfully"})
 }

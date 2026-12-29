@@ -10,7 +10,7 @@ This file does not replace live code. It tells you which invariants must survive
 
 ## Primary source of truth
 
-1. `internal/router/router.go`
+1. `internal/router/http_router.go`
 2. `internal/config/app.go`
 3. relevant middleware under `internal/middleware/*`
 4. relevant module usecases
@@ -181,6 +181,10 @@ Stop and inspect more live code if any of these happen:
 - changing upload metadata or hook type without registry audit
 - assuming API-key scope replaces Casbin or tenant checks
 - changing organization membership without cache invalidation review
+
+## Pre-merge checklist
+
+- `scripts/guard-time-conventions.sh` passes cleanly (no `.Unix()`, `date.Location()`, un-timezoned `toLocale*`, or `deleted_at IS NULL`).
 
 ## Hard rules
 

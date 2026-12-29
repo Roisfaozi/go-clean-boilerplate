@@ -32,12 +32,28 @@ func TestNewConfig_DefaultValues(t *testing.T) {
 	assert.Equal(t, "info", cfg.Log.Level)
 	assert.Equal(t, "localhost", cfg.Mysql.Host)
 	assert.Equal(t, 3306, cfg.Mysql.Port)
+	assert.Equal(t, 10, cfg.Mysql.IdleConnection)
+	assert.Equal(t, 25, cfg.Mysql.MaxConnection)
+	assert.Equal(t, 300, cfg.Mysql.MaxLifeTimeConnection)
 	assert.Equal(t, "localhost:6379", cfg.Redis.Addr)
 	assert.Equal(t, true, cfg.Casbin.Enabled)
 	assert.Equal(t, true, cfg.RateLimit.Enabled)
 	assert.Equal(t, "memory", cfg.RateLimit.Store)
 	assert.Equal(t, "local", cfg.Storage.Driver)
 	assert.Empty(t, cfg.Server.FrontendBaseURL)
+}
+
+func TestNewConfig_MySQLPoolEnvOverrides(t *testing.T) {
+	setupTestEnv(t)
+	t.Setenv("MYSQL_IDLE_CONNECTION", "15")
+	t.Setenv("MYSQL_MAX_CONNECTION", "40")
+	t.Setenv("MYSQL_MAX_LIFE_TIME_CONNECTION", "600")
+
+	cfg, err := NewConfig()
+	require.NoError(t, err)
+	assert.Equal(t, 15, cfg.Mysql.IdleConnection)
+	assert.Equal(t, 40, cfg.Mysql.MaxConnection)
+	assert.Equal(t, 600, cfg.Mysql.MaxLifeTimeConnection)
 }
 
 func TestNewConfig_FrontendBaseURLOverride(t *testing.T) {
@@ -188,4 +204,23 @@ func TestNewConfig_EnvOnlyKeysAreBound(t *testing.T) {
 	assert.Equal(t, 7*time.Second, cfg.Redis.DialTimeout)
 	assert.Equal(t, 8*time.Second, cfg.Redis.ReadTimeout)
 	assert.Equal(t, 9*time.Second, cfg.Redis.WriteTimeout)
+}
+
+func TestNewConfig_WorkerSchedulerToggle(t *testing.T) {
+	t.Run("defaults to true", func(t *testing.T) {
+		setupTestEnv(t)
+
+		cfg, err := NewConfig()
+		require.NoError(t, err)
+		assert.True(t, cfg.Worker.SchedulerEnabled)
+	})
+
+	t.Run("can be disabled via WORKER_SCHEDULER_ENABLED", func(t *testing.T) {
+		setupTestEnv(t)
+		t.Setenv("WORKER_SCHEDULER_ENABLED", "false")
+
+		cfg, err := NewConfig()
+		require.NoError(t, err)
+		assert.False(t, cfg.Worker.SchedulerEnabled)
+	})
 }
