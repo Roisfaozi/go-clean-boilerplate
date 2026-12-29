@@ -37,10 +37,13 @@ func openSQLXDB(cfg *AppConfig) (*sqlx.DB, error) {
 }
 
 // NewSQLXDatabase creates and connects a new *sqlx.DB connection pool.
-func NewSQLXDatabase(cfg *AppConfig, log *logrus.Logger) *sqlx.DB {
+func NewSQLXDatabase(cfg *AppConfig, log *logrus.Logger) (*sqlx.DB, error) {
 	db, err := openSQLXDB(cfg)
 	if err != nil {
-		log.Fatalf("Failed to open database connection: %v", err)
+		if log != nil {
+			log.Errorf("Failed to open database connection: %v", err)
+		}
+		return nil, fmt.Errorf("failed to open database connection: %w", err)
 	}
 
 	db.SetMaxIdleConns(cfg.Mysql.IdleConnection)
@@ -51,8 +54,12 @@ func NewSQLXDatabase(cfg *AppConfig, log *logrus.Logger) *sqlx.DB {
 	defer cancel()
 
 	if err := db.PingContext(ctx); err != nil {
-		log.Fatalf("Failed to ping database: %v", err)
+		_ = db.Close()
+		if log != nil {
+			log.Errorf("Failed to ping database: %v", err)
+		}
+		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
 
-	return db
+	return db, nil
 }

@@ -2,7 +2,13 @@ package config
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/sse"
 	ws2 "github.com/Roisfaozi/go-clean-boilerplate/pkg/ws"
@@ -30,8 +36,9 @@ func TestLifecycleHookStartupAndShutdownOrder(t *testing.T) {
 	app := fxtest.New(t,
 		fx.Invoke(func(lc fx.Lifecycle) {
 			registerLifecycleHooks(lc, lifecycleHooks{
-				StartHTTP: func() {
+				StartHTTP: func(context.Context) error {
 					events = append(events, "http:start")
+					return nil
 				},
 				StopHTTP: func(context.Context) error {
 					events = append(events, "http:stop")
@@ -167,4 +174,128 @@ func TestRegisterAppLifecycleWithStubApplication(t *testing.T) {
 		"broadcaster:stop",
 		"tracer:shutdown",
 	}, stopOrder)
+}
+
+func TestRegisterAppLifecycle_SyncBindSuccess(t *testing.T) {
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+
+	application := &Application{
+		Server: &http.Server{
+			Addr:    "127.0.0.1:0",
+			Handler: http.NewServeMux(),
+		},
+		Log: logger,
+	}
+
+	fxApp := fxtest.New(t,
+		fx.Supply(application, logger),
+		fx.Invoke(RegisterAppLifecycle),
+	)
+
+	fxApp.RequireStart()
+	fxApp.RequireStop()
+}
+
+func TestRegisterAppLifecycle_SyncBindErrorFailsStartImmediately(t *testing.T) {
+	occupiedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = occupiedLn.Close() }()
+
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+
+	var processorStopped atomic.Bool
+	application := &Application{
+		Server: &http.Server{
+			Addr:    occupiedLn.Addr().String(),
+			Handler: http.NewServeMux(),
+		},
+		Log: logger,
+		TaskProcessor: &stubTaskProcessor{
+			onStop: func() {
+				processorStopped.Store(true)
+			},
+		},
+	}
+
+	fxApp := fx.New(
+		fx.NopLogger,
+		fx.Supply(application, logger),
+		fx.Invoke(RegisterAppLifecycle),
+	)
+
+	startCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	err = fxApp.Start(startCtx)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to bind HTTP listener")
+	assert.True(t, processorStopped.Load(), "earlier lifecycle hooks must be rolled back when HTTP bind fails")
+}
+
+type failingAcceptListener struct {
+	addr net.Addr
+	err  error
+}
+
+func (f *failingAcceptListener) Accept() (net.Conn, error) {
+	return nil, f.err
+}
+
+func (f *failingAcceptListener) Close() error {
+	return nil
+}
+
+func (f *failingAcceptListener) Addr() net.Addr {
+	return f.addr
+}
+
+type spyShutdowner struct {
+	calledCh chan struct{}
+	opts     []fx.ShutdownOption
+}
+
+func (s *spyShutdowner) Shutdown(opts ...fx.ShutdownOption) error {
+	s.opts = append(s.opts, opts...)
+	select {
+	case s.calledCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func TestRegisterAppLifecycle_UnexpectedServeExitTriggersShutdown(t *testing.T) {
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+
+	spy := &spyShutdowner{calledCh: make(chan struct{}, 1)}
+	application := &Application{
+		Server: &http.Server{
+			Addr:    "127.0.0.1:0",
+			Handler: http.NewServeMux(),
+		},
+		Log: logger,
+	}
+
+	fxApp := fxtest.New(t,
+		fx.Invoke(func(lc fx.Lifecycle) {
+			registerAppLifecycleWithListener(lc, spy, application, logger, func(context.Context, string) (net.Listener, error) {
+				return &failingAcceptListener{
+					addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345},
+					err:  errors.New("simulated listener accept failure"),
+				}, nil
+			})
+		}),
+	)
+
+	fxApp.RequireStart()
+
+	select {
+	case <-spy.calledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected fx.Shutdowner.Shutdown to be called after unexpected Serve exit")
+	}
+
+	fxApp.RequireStop()
 }
