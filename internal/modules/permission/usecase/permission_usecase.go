@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	accessRepository "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/access/repository"
+	auditModel "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/model"
 	auditUseCase "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/usecase"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/permission/model"
 	roleRepository "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/role/repository"
@@ -71,6 +72,7 @@ type PermissionUseCase struct {
 	UserRepo   userRepository.UserRepository
 	AccessRepo accessRepository.AccessRepository
 	AuditUC    auditUseCase.AuditUseCase
+	tm         tx.WithTransactionManager
 }
 
 func NewPermissionUseCase(
@@ -80,7 +82,12 @@ func NewPermissionUseCase(
 	userRepo userRepository.UserRepository,
 	accessRepo accessRepository.AccessRepository,
 	auditUC auditUseCase.AuditUseCase,
+	tm ...tx.WithTransactionManager,
 ) IPermissionUseCase {
+	var txMgr tx.WithTransactionManager
+	if len(tm) > 0 {
+		txMgr = tm[0]
+	}
 	return &PermissionUseCase{
 		enforcer:   enforcer,
 		log:        log,
@@ -88,7 +95,18 @@ func NewPermissionUseCase(
 		UserRepo:   userRepo,
 		AccessRepo: accessRepo,
 		AuditUC:    auditUC,
+		tm:         txMgr,
 	}
+}
+
+func (uc *PermissionUseCase) resolveTransactionManager() tx.WithTransactionManager {
+	if uc.tm != nil {
+		return uc.tm
+	}
+	if provider, ok := uc.enforcer.(TransactionManagerProvider); ok {
+		return provider.TransactionManager()
+	}
+	return nil
 }
 
 func (uc *PermissionUseCase) BatchCheckPermission(ctx context.Context, userID string, items []model.PermissionCheckItem) (map[string]bool, error) {
@@ -207,19 +225,76 @@ func (uc *PermissionUseCase) AssignRoleToUser(ctx context.Context, userID, role,
 
 	uc.log.WithContext(ctx).Infof("User and Role validated. Removing existing roles and assigning role '%s' to user '%s' in domain '%s'", role, userID, domain)
 
-	enf := uc.enforcer.WithContext(ctx)
+	actorID, _ := authcontext.UserIDFromContext(ctx)
 
-	// Remove existing roles for this user in the specified domain
-	_, err = enf.RemoveFilteredGroupingPolicy(0, userID, "", domain)
-	if err != nil {
-		uc.log.WithContext(ctx).Errorf("Failed to remove existing roles in domain '%s': %v", domain, err)
-		return exception.ErrInternalServer
+	assignWork := func(txCtx context.Context) error {
+		enf := uc.enforcer.WithContext(txCtx)
+
+		oldRoles, err := enf.GetRolesForUser(userID, domain)
+		if err != nil {
+			uc.log.WithContext(txCtx).Errorf("Failed to inspect existing roles in domain '%s': %v", domain, err)
+			return exception.ErrInternalServer
+		}
+
+		// Remove existing roles for this user in the specified domain
+		_, err = enf.RemoveFilteredGroupingPolicy(0, userID, "", domain)
+		if err != nil {
+			uc.log.WithContext(txCtx).Errorf("Failed to remove existing roles in domain '%s': %v", domain, err)
+			return exception.ErrInternalServer
+		}
+
+		_, err = enf.AddGroupingPolicy(userID, role, domain)
+		if err != nil {
+			uc.log.WithContext(txCtx).Errorf("Failed to add grouping policy: %v", err)
+			return err
+		}
+
+		if uc.AuditUC != nil {
+			auditUserID := actorID
+			if auditUserID == "" {
+				auditUserID = userID
+			}
+			auditReq := auditModel.CreateAuditLogRequest{
+				UserID:   auditUserID,
+				Action:   "ASSIGN_ROLE",
+				Entity:   "users",
+				EntityID: userID,
+				OldValues: map[string]any{
+					"roles":  oldRoles,
+					"domain": domain,
+				},
+				NewValues: map[string]any{
+					"role":   role,
+					"domain": domain,
+				},
+			}
+			if domain != "global" {
+				auditReq.OrganizationID = domain
+			}
+			if err := uc.AuditUC.LogActivity(txCtx, auditReq); err != nil {
+				uc.log.WithContext(txCtx).Errorf("Failed to record audit log for role assignment: %v", err)
+				return err
+			}
+		}
+
+		return nil
 	}
 
-	_, err = enf.AddGroupingPolicy(userID, role, domain)
-	if err != nil {
-		uc.log.WithContext(ctx).Errorf("Failed to add grouping policy: %v", err)
+	_, alreadyInTx := tx.DBTXFromContext(ctx)
+	if !alreadyInTx {
+		if tm := uc.resolveTransactionManager(); tm != nil {
+			if err := tm.WithinTransaction(ctx, assignWork); err != nil {
+				return err
+			}
+			return uc.ReloadPolicy(ctx)
+		}
+	}
+
+	if err := assignWork(ctx); err != nil {
 		return err
+	}
+	if !alreadyInTx {
+		return uc.ReloadPolicy(ctx)
 	}
 	return nil
 }
@@ -425,6 +500,12 @@ func (uc *PermissionUseCase) ReloadPolicy(ctx context.Context) error {
 	if err := uc.enforcer.LoadPolicy(); err != nil {
 		uc.log.WithContext(ctx).Errorf("Failed to reload Casbin policy: %v", err)
 		return err
+	}
+	if notifier, ok := uc.enforcer.(PolicyUpdateNotifier); ok {
+		if err := notifier.NotifyPolicyUpdated(); err != nil {
+			uc.log.WithContext(ctx).WithError(err).Warn("Failed to publish Casbin policy update notification")
+			return err
+		}
 	}
 
 	return nil

@@ -8,6 +8,7 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/tx"
 	"github.com/casbin/casbin/v3/model"
 	"github.com/casbin/casbin/v3/persist"
+	"github.com/jmoiron/sqlx"
 )
 
 type CasbinRule struct {
@@ -29,6 +30,17 @@ func NewSQLXCasbinAdapter(dbtx tx.DBTX) *SQLXCasbinAdapter {
 	return &SQLXCasbinAdapter{dbtx: dbtx}
 }
 
+// DB returns the underlying *sqlx.DB when the adapter is not already bound to a transaction.
+func (a *SQLXCasbinAdapter) DB() *sqlx.DB {
+	if a == nil {
+		return nil
+	}
+	if db, ok := a.dbtx.(*sqlx.DB); ok {
+		return db
+	}
+	return nil
+}
+
 func (a *SQLXCasbinAdapter) LoadPolicy(m model.Model) error {
 	ctx := context.Background()
 	query := `SELECT id, ptype, v0, v1, v2, v3, v4, v5 FROM casbin_rule`
@@ -38,16 +50,26 @@ func (a *SQLXCasbinAdapter) LoadPolicy(m model.Model) error {
 	}
 
 	for _, rule := range rules {
-		loadRule(rule, m)
+		if err := loadRule(rule, m); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func loadRule(rule CasbinRule, m model.Model) {
-	lineText := rule.Ptype
+func loadRule(rule CasbinRule, m model.Model) error {
+	ptype := strings.TrimSpace(rule.Ptype)
+	if ptype == "" {
+		return fmt.Errorf("corrupt casbin_rule row id=%d: empty ptype", rule.ID)
+	}
+
 	vals := []*string{rule.V0, rule.V1, rule.V2, rule.V3, rule.V4, rule.V5}
 	for len(vals) > 0 && (vals[len(vals)-1] == nil || *vals[len(vals)-1] == "") {
 		vals = vals[:len(vals)-1]
+	}
+
+	if len(vals) == 0 {
+		return fmt.Errorf("corrupt casbin_rule row id=%d (%s): empty policy values", rule.ID, ptype)
 	}
 
 	policy := make([]string, 0, len(vals))
@@ -58,22 +80,44 @@ func loadRule(rule CasbinRule, m model.Model) {
 		}
 		policy = append(policy, *v)
 	}
-	if len(policy) > 0 {
-		lineText += ", " + strings.Join(policy, ", ")
+
+	lineText := ptype + ", " + strings.Join(policy, ", ")
+	if err := persist.LoadPolicyLine(lineText, m); err != nil {
+		return fmt.Errorf("failed to load casbin_rule row id=%d (%q): %w", rule.ID, lineText, err)
 	}
-	_ = persist.LoadPolicyLine(lineText, m)
+	return nil
 }
 
 func (a *SQLXCasbinAdapter) SavePolicy(m model.Model) error {
 	ctx := context.Background()
+	if db, ok := a.dbtx.(*sqlx.DB); ok {
+		sqlTx, err := db.BeginTxx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("failed to begin SavePolicy transaction: %w", err)
+		}
+		if err := savePolicyWithDBTX(ctx, sqlTx, m); err != nil {
+			if rbErr := sqlTx.Rollback(); rbErr != nil {
+				return fmt.Errorf("SavePolicy failed (%w) and rollback failed (%v)", err, rbErr)
+			}
+			return err
+		}
+		if err := sqlTx.Commit(); err != nil {
+			return fmt.Errorf("failed to commit SavePolicy transaction: %w", err)
+		}
+		return nil
+	}
+	return savePolicyWithDBTX(ctx, a.dbtx, m)
+}
+
+func savePolicyWithDBTX(ctx context.Context, dbtx tx.DBTX, m model.Model) error {
 	dropQuery := `DELETE FROM casbin_rule`
-	if _, err := a.dbtx.ExecContext(ctx, dropQuery); err != nil {
+	if _, err := dbtx.ExecContext(ctx, dropQuery); err != nil {
 		return err
 	}
 
 	for ptype, ast := range m["p"] {
 		for _, rule := range ast.Policy {
-			if err := a.saveRule(ctx, ptype, rule); err != nil {
+			if err := saveRuleWithDBTX(ctx, dbtx, ptype, rule); err != nil {
 				return err
 			}
 		}
@@ -81,7 +125,7 @@ func (a *SQLXCasbinAdapter) SavePolicy(m model.Model) error {
 
 	for ptype, ast := range m["g"] {
 		for _, rule := range ast.Policy {
-			if err := a.saveRule(ctx, ptype, rule); err != nil {
+			if err := saveRuleWithDBTX(ctx, dbtx, ptype, rule); err != nil {
 				return err
 			}
 		}
@@ -91,6 +135,10 @@ func (a *SQLXCasbinAdapter) SavePolicy(m model.Model) error {
 }
 
 func (a *SQLXCasbinAdapter) saveRule(ctx context.Context, ptype string, rule []string) error {
+	return saveRuleWithDBTX(ctx, a.dbtx, ptype, rule)
+}
+
+func saveRuleWithDBTX(ctx context.Context, dbtx tx.DBTX, ptype string, rule []string) error {
 	cols := []string{"ptype"}
 	args := []any{ptype}
 	for i, val := range rule {
@@ -108,7 +156,7 @@ func (a *SQLXCasbinAdapter) saveRule(ctx context.Context, ptype string, rule []s
 		strings.Join(placeholders, ", "),
 	)
 
-	_, err := a.dbtx.ExecContext(ctx, query, args...)
+	_, err := dbtx.ExecContext(ctx, query, args...)
 	return err
 }
 
