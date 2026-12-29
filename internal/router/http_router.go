@@ -447,6 +447,12 @@ const healthCheckTimeout = 2 * time.Second
 
 // GetStdHealthLive returns an http.HandlerFunc that always responds 200 OK
 // to signal process liveness without touching external dependencies.
+// @Summary      Liveness probe
+// @Description  Returns 200 OK when the API process is alive without checking external dependencies.
+// @Tags         health
+// @Produce      json
+// @Success      200  {object}  map[string]interface{}
+// @Router       /health/live [get]
 func GetStdHealthLive() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		response.WriteJSON(w, http.StatusOK, map[string]any{
@@ -457,6 +463,13 @@ func GetStdHealthLive() http.HandlerFunc {
 
 // GetStdHealthReady returns an http.HandlerFunc that pings mandatory dependencies
 // (MySQL and Redis) with a short timeout and returns 503 if any check fails.
+// @Summary      Readiness probe
+// @Description  Pings mandatory dependencies (MySQL and Redis) and returns 503 Service Unavailable if any check fails.
+// @Tags         health
+// @Produce      json
+// @Success      200  {object}  map[string]interface{}
+// @Failure      503  {object}  map[string]interface{}  "Service degraded"
+// @Router       /health/ready [get]
 func GetStdHealthReady(db *sqlx.DB, redisClient *redis.Client) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
@@ -501,6 +514,12 @@ func GetStdHealthReady(db *sqlx.DB, redisClient *redis.Client) http.HandlerFunc 
 }
 
 // GetStdHealth returns http.HandlerFunc checking MySQL and Redis connectivity.
+// @Summary      Health check
+// @Description  Returns backward-compatible health status with MySQL and Redis connectivity details.
+// @Tags         health
+// @Produce      json
+// @Success      200  {object}  map[string]interface{}
+// @Router       /health [get]
 func GetStdHealth(db *sqlx.DB, redisClient *redis.Client) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
