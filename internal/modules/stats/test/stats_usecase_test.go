@@ -3,6 +3,7 @@ package test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/stats/model"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/stats/usecase"
@@ -218,4 +219,94 @@ func TestStatsUseCase_GetSystemInsights_Success(t *testing.T) {
 	assert.NotNil(t, insights)
 	assert.IsType(t, &model.SystemInsights{}, insights)
 	assert.NotEmpty(t, insights.MostActiveRole)
+}
+
+func TestStatsUseCase_GetDashboardActivity_CapsMaxDays(t *testing.T) {
+	_, uc := setupStatsTest(t)
+	ctx := database.SetOrganizationContext(context.Background(), "org-1")
+
+	activity, err := uc.GetDashboardActivity(ctx, 365)
+
+	require.NoError(t, err)
+	require.NotNil(t, activity)
+	assert.Len(t, activity.Points, 90)
+}
+
+func TestStatsUseCase_GetDashboardActivity_HalfOpenDayBounds(t *testing.T) {
+	db, uc := setupStatsTest(t)
+
+	loc, err := time.LoadLocation("Asia/Jakarta")
+	require.NoError(t, err)
+	now := time.Now().In(loc)
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	yesterdayStart := todayStart.AddDate(0, 0, -1)
+	tomorrowStart := todayStart.AddDate(0, 0, 1)
+
+	yesterdayLastMs := todayStart.Add(-time.Millisecond).UnixMilli()
+	todayFirstMs := todayStart.UnixMilli()
+	todayLastMs := tomorrowStart.Add(-time.Millisecond).UnixMilli()
+	tomorrowFirstMs := tomorrowStart.UnixMilli()
+
+	// Yesterday 23:59:59.999 -> day N (index 0)
+	db.MustExec(`INSERT INTO audit_logs (id, action, organization_id, created_at, deleted_at) VALUES ('y-last', 'LOGIN', 'org-1', ?, 0)`, yesterdayLastMs)
+	// Today 00:00:00.000 -> day N+1 (index 1)
+	db.MustExec(`INSERT INTO audit_logs (id, action, organization_id, created_at, deleted_at) VALUES ('t-first', 'UPDATE', 'org-1', ?, 0)`, todayFirstMs)
+	// Today 23:59:59.999 -> day N+1 (index 1)
+	db.MustExec(`INSERT INTO audit_logs (id, action, organization_id, created_at, deleted_at) VALUES ('t-last', 'LOGIN', 'org-1', ?, 0)`, todayLastMs)
+	// Tomorrow 00:00:00.000 -> excluded by < windowEnd
+	db.MustExec(`INSERT INTO audit_logs (id, action, organization_id, created_at, deleted_at) VALUES ('tmr-first', 'LOGIN', 'org-1', ?, 0)`, tomorrowFirstMs)
+	// Soft-deleted and other-org rows -> excluded
+	db.MustExec(`INSERT INTO audit_logs (id, action, organization_id, created_at, deleted_at) VALUES ('deleted', 'LOGIN', 'org-1', ?, 12345)`, todayFirstMs)
+	db.MustExec(`INSERT INTO audit_logs (id, action, organization_id, created_at, deleted_at) VALUES ('other-org', 'LOGIN', 'org-2', ?, 0)`, todayFirstMs)
+
+	ctx := database.SetOrganizationContext(context.Background(), "org-1")
+	activity, err := uc.GetDashboardActivity(ctx, 2)
+
+	require.NoError(t, err)
+	require.Len(t, activity.Points, 2)
+
+	assert.Equal(t, yesterdayStart.Format("2006-01-02"), activity.Points[0].Date)
+	assert.Equal(t, int64(1), activity.Points[0].Audits)
+	assert.Equal(t, int64(1), activity.Points[0].Logins)
+
+	assert.Equal(t, todayStart.Format("2006-01-02"), activity.Points[1].Date)
+	assert.Equal(t, int64(2), activity.Points[1].Audits)
+	assert.Equal(t, int64(1), activity.Points[1].Logins)
+
+	// Platform activity includes org-2 row for today.
+	platformCtx := database.SetPlatformReadContext(context.Background(), true)
+	platformActivity, err := uc.GetPlatformDashboardActivity(platformCtx, 2)
+
+	require.NoError(t, err)
+	require.Len(t, platformActivity.Points, 2)
+	assert.Equal(t, int64(1), platformActivity.Points[0].Audits)
+	assert.Equal(t, int64(1), platformActivity.Points[0].Logins)
+	assert.Equal(t, int64(3), platformActivity.Points[1].Audits)
+	assert.Equal(t, int64(2), platformActivity.Points[1].Logins)
+}
+
+func TestStatsUseCase_PropagatesDatabaseErrors(t *testing.T) {
+	db, uc := setupStatsTest(t)
+	require.NoError(t, db.Close())
+
+	tenantCtx := database.SetOrganizationContext(context.Background(), "org-1")
+	platformCtx := database.SetPlatformReadContext(context.Background(), true)
+
+	_, err := uc.GetDashboardSummary(tenantCtx)
+	assert.Error(t, err)
+
+	_, err = uc.GetPlatformDashboardSummary(platformCtx)
+	assert.Error(t, err)
+
+	_, err = uc.GetDashboardActivity(tenantCtx, 7)
+	assert.Error(t, err)
+
+	_, err = uc.GetPlatformDashboardActivity(platformCtx, 7)
+	assert.Error(t, err)
+
+	_, err = uc.GetSystemInsights(tenantCtx)
+	assert.Error(t, err)
+
+	_, err = uc.GetPlatformSystemInsights(platformCtx)
+	assert.Error(t, err)
 }

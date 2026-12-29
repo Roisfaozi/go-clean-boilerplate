@@ -18,6 +18,9 @@ const (
 	defaultLogLevel                      = "info"
 	defaultMySQLHost                     = "localhost"
 	defaultMySQLPort                     = 3306
+	defaultMySQLIdleConnection           = 10
+	defaultMySQLMaxConnection            = 25
+	defaultMySQLMaxLifeTimeConnection    = 300
 	defaultRedisAddr                     = "localhost:6379"
 	defaultJWTAccessDuration             = "15m"
 	defaultJWTRefreshDuration            = "24h"
@@ -271,6 +274,9 @@ func NewConfig() (*AppConfig, error) {
 	v.SetDefault("log.level", defaultLogLevel)
 	v.SetDefault("mysql.host", defaultMySQLHost)
 	v.SetDefault("mysql.port", defaultMySQLPort)
+	v.SetDefault("mysql.idle_connection", defaultMySQLIdleConnection)
+	v.SetDefault("mysql.max_connection", defaultMySQLMaxConnection)
+	v.SetDefault("mysql.max_life_time_connection", defaultMySQLMaxLifeTimeConnection)
 	v.SetDefault("redis.addr", defaultRedisAddr)
 	v.SetDefault("jwt.access_duration", defaultJWTAccessDuration)
 	v.SetDefault("jwt.refresh_duration", defaultJWTRefreshDuration)

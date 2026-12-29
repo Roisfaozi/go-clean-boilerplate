@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -108,4 +109,85 @@ func TestNewSQLXDatabase_ReturnsErrorWhenUnreachable(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, db)
 	assert.Contains(t, err.Error(), "failed to ping database")
+}
+
+func TestNormalizeMySQLPoolConfig(t *testing.T) {
+	tests := []struct {
+		name         string
+		cfg          MySqlConfig
+		wantIdle     int
+		wantMaxOpen  int
+		wantLifetime time.Duration
+	}{
+		{
+			name:         "zero values fall back to safe positive defaults",
+			cfg:          MySqlConfig{},
+			wantIdle:     defaultMySQLIdleConnection,
+			wantMaxOpen:  defaultMySQLMaxConnection,
+			wantLifetime: time.Duration(defaultMySQLMaxLifeTimeConnection) * time.Second,
+		},
+		{
+			name: "negative values fall back to safe positive defaults",
+			cfg: MySqlConfig{
+				IdleConnection:        -5,
+				MaxConnection:         -10,
+				MaxLifeTimeConnection: -30,
+			},
+			wantIdle:     defaultMySQLIdleConnection,
+			wantMaxOpen:  defaultMySQLMaxConnection,
+			wantLifetime: time.Duration(defaultMySQLMaxLifeTimeConnection) * time.Second,
+		},
+		{
+			name: "idle exceeding max open is clamped to max open",
+			cfg: MySqlConfig{
+				IdleConnection:        30,
+				MaxConnection:         12,
+				MaxLifeTimeConnection: 120,
+			},
+			wantIdle:     12,
+			wantMaxOpen:  12,
+			wantLifetime: 120 * time.Second,
+		},
+		{
+			name: "valid custom positive values preserved",
+			cfg: MySqlConfig{
+				IdleConnection:        8,
+				MaxConnection:         40,
+				MaxLifeTimeConnection: 600,
+			},
+			wantIdle:     8,
+			wantMaxOpen:  40,
+			wantLifetime: 600 * time.Second,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotIdle, gotMaxOpen, gotLifetime := normalizeMySQLPoolConfig(tt.cfg)
+			assert.Equal(t, tt.wantIdle, gotIdle)
+			assert.Equal(t, tt.wantMaxOpen, gotMaxOpen)
+			assert.Equal(t, tt.wantLifetime, gotLifetime)
+		})
+	}
+}
+
+func TestApplySQLXPoolConfig_SetsPositiveMaxOpenConnections(t *testing.T) {
+	db, err := openSQLXDB(&AppConfig{
+		Mysql: MySqlConfig{
+			User:     "root",
+			Password: "password",
+			Host:     "localhost",
+			Port:     3306,
+			DBName:   "app",
+		},
+	})
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	applySQLXPoolConfig(db, MySqlConfig{
+		IdleConnection:        0,
+		MaxConnection:         0,
+		MaxLifeTimeConnection: 0,
+	})
+	assert.Equal(t, defaultMySQLMaxConnection, db.Stats().MaxOpenConnections)
 }

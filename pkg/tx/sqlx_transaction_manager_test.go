@@ -92,3 +92,94 @@ func TestSQLXTransactionManager_Panic(t *testing.T) {
 
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestSQLXTransactionManager_NestedSuccessReusesTransaction(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() {
+		_ = db.Close()
+	}()
+
+	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	logger := logrus.New()
+	logger.SetOutput(&NoOpWriter{})
+
+	tm := tx.NewSQLXTransactionManager(sqlxDB, logger)
+
+	mock.ExpectBegin()
+	mock.ExpectCommit()
+
+	var outerDBTX, innerDBTX tx.DBTX
+	err = tm.WithinTransaction(context.Background(), func(ctx context.Context) error {
+		var ok bool
+		outerDBTX, ok = tx.DBTXFromContext(ctx)
+		require.True(t, ok)
+		require.NotNil(t, outerDBTX)
+
+		return tm.WithinTransaction(ctx, func(nestedCtx context.Context) error {
+			var innerOk bool
+			innerDBTX, innerOk = tx.DBTXFromContext(nestedCtx)
+			require.True(t, innerOk)
+			require.NotNil(t, innerDBTX)
+			return nil
+		})
+	})
+
+	assert.NoError(t, err)
+	assert.Same(t, outerDBTX, innerDBTX)
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSQLXTransactionManager_NestedErrorRollsBackOuter(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() {
+		_ = db.Close()
+	}()
+
+	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	logger := logrus.New()
+	logger.SetOutput(&NoOpWriter{})
+
+	tm := tx.NewSQLXTransactionManager(sqlxDB, logger)
+
+	mock.ExpectBegin()
+	mock.ExpectRollback()
+
+	innerErr := errors.New("inner transaction failed")
+	err = tm.WithinTransaction(context.Background(), func(ctx context.Context) error {
+		return tm.WithinTransaction(ctx, func(nestedCtx context.Context) error {
+			return innerErr
+		})
+	})
+
+	assert.ErrorIs(t, err, innerErr)
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSQLXTransactionManager_NestedPanicRollsBackOuter(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() {
+		_ = db.Close()
+	}()
+
+	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	logger := logrus.New()
+	logger.SetOutput(&NoOpWriter{})
+
+	tm := tx.NewSQLXTransactionManager(sqlxDB, logger)
+
+	mock.ExpectBegin()
+	mock.ExpectRollback()
+
+	assert.PanicsWithValue(t, "nested panic", func() {
+		_ = tm.WithinTransaction(context.Background(), func(ctx context.Context) error {
+			return tm.WithinTransaction(ctx, func(nestedCtx context.Context) error {
+				panic("nested panic")
+			})
+		})
+	})
+
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
