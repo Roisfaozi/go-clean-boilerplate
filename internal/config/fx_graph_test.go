@@ -13,6 +13,7 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/middleware"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/sse"
 	ws2 "github.com/Roisfaozi/go-clean-boilerplate/pkg/ws"
+	"github.com/hibiken/asynq"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -323,5 +324,23 @@ func TestRegisterAppLifecycle_MemoryRateLimiterStartAndStop(t *testing.T) {
 	// Stopping again after Fx OnStop must remain idempotent.
 	require.NotPanics(t, func() {
 		memLimiter.Stop()
+	})
+}
+
+func TestProvideScheduler_HonorsConfigToggle(t *testing.T) {
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	redisOpt := asynq.RedisClientOpt{Addr: "127.0.0.1:6379"}
+
+	t.Run("returns nil when disabled", func(t *testing.T) {
+		cfg := &AppConfig{Worker: WorkerConfig{SchedulerEnabled: false}}
+		scheduler := provideScheduler(cfg, redisOpt, logger)
+		assert.Nil(t, scheduler)
+	})
+
+	t.Run("returns registered scheduler when enabled", func(t *testing.T) {
+		cfg := &AppConfig{Worker: WorkerConfig{SchedulerEnabled: true}}
+		scheduler := provideScheduler(cfg, redisOpt, logger)
+		require.NotNil(t, scheduler)
 	})
 }

@@ -205,3 +205,22 @@ func TestNewConfig_EnvOnlyKeysAreBound(t *testing.T) {
 	assert.Equal(t, 8*time.Second, cfg.Redis.ReadTimeout)
 	assert.Equal(t, 9*time.Second, cfg.Redis.WriteTimeout)
 }
+
+func TestNewConfig_WorkerSchedulerToggle(t *testing.T) {
+	t.Run("defaults to true", func(t *testing.T) {
+		setupTestEnv(t)
+
+		cfg, err := NewConfig()
+		require.NoError(t, err)
+		assert.True(t, cfg.Worker.SchedulerEnabled)
+	})
+
+	t.Run("can be disabled via WORKER_SCHEDULER_ENABLED", func(t *testing.T) {
+		setupTestEnv(t)
+		t.Setenv("WORKER_SCHEDULER_ENABLED", "false")
+
+		cfg, err := NewConfig()
+		require.NoError(t, err)
+		assert.False(t, cfg.Worker.SchedulerEnabled)
+	})
+}
