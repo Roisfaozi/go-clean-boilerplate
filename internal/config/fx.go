@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 
 	"github.com/sirupsen/logrus"
@@ -86,7 +87,7 @@ var CoreFxModule = fx.Module("core",
 )
 
 type lifecycleHooks struct {
-	StartHTTP        func()
+	StartHTTP        func(context.Context) error
 	StopHTTP         func(context.Context) error
 	StartScheduler   func()
 	StopScheduler    func()
@@ -206,7 +207,7 @@ func registerLifecycleHooks(lc fx.Lifecycle, hooks lifecycleHooks) {
 	lc.Append(fx.Hook{
 		OnStart: func(ctx context.Context) error {
 			if hooks.StartHTTP != nil {
-				hooks.StartHTTP()
+				return hooks.StartHTTP(ctx)
 			}
 			return nil
 		},
@@ -219,8 +220,23 @@ func registerLifecycleHooks(lc fx.Lifecycle, hooks lifecycleHooks) {
 	})
 }
 
+type tcpListenFunc func(ctx context.Context, addr string) (net.Listener, error)
+
 // RegisterAppLifecycle registers ordered Fx lifecycle hooks for graceful startup and shutdown.
-func RegisterAppLifecycle(lc fx.Lifecycle, app *Application, log *logrus.Logger) {
+func RegisterAppLifecycle(lc fx.Lifecycle, shutdowner fx.Shutdowner, app *Application, log *logrus.Logger) {
+	registerAppLifecycleWithListener(lc, shutdowner, app, log, func(ctx context.Context, addr string) (net.Listener, error) {
+		var listenCfg net.ListenConfig
+		return listenCfg.Listen(ctx, "tcp", addr)
+	})
+}
+
+func registerAppLifecycleWithListener(
+	lc fx.Lifecycle,
+	shutdowner fx.Shutdowner,
+	app *Application,
+	log *logrus.Logger,
+	listen tcpListenFunc,
+) {
 	if log == nil && app != nil {
 		log = app.Log
 	}
@@ -242,16 +258,26 @@ func RegisterAppLifecycle(lc fx.Lifecycle, app *Application, log *logrus.Logger)
 	}
 
 	registerLifecycleHooks(lc, lifecycleHooks{
-		StartHTTP: func() {
+		StartHTTP: func(ctx context.Context) error {
 			if app == nil || app.Server == nil {
-				return
+				return nil
 			}
+			ln, err := listen(ctx, app.Server.Addr)
+			if err != nil {
+				return fmt.Errorf("failed to bind HTTP listener on %s: %w", app.Server.Addr, err)
+			}
+			logInfof("Server listening on %s", ln.Addr().String())
 			go func() {
-				logInfof("Server starting on %s", app.Server.Addr)
-				if err := app.Server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-					logErrorf("Server error: %v", err)
+				if err := app.Server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					logErrorf("HTTP server stopped unexpectedly: %v", err)
+					if shutdowner != nil {
+						if shutErr := shutdowner.Shutdown(fx.ExitCode(1)); shutErr != nil {
+							logErrorf("Failed to trigger Fx shutdown: %v", shutErr)
+						}
+					}
 				}
 			}()
+			return nil
 		},
 		StopHTTP: func(ctx context.Context) error {
 			if app == nil || app.Server == nil {

@@ -493,8 +493,15 @@ func NewApplication(cfg *AppConfig) (*Application, error) {
 	configureCircuitBreaker(cfg)
 	tracerShutdown := provideTracerShutdown(cfg, logger)
 	validate := NewValidator()
-	sqlxDB := NewSQLXDatabase(cfg, logger)
-	redisClient := NewRedisConfig(cfg, logger)
+	sqlxDB, err := NewSQLXDatabase(cfg, logger)
+	if err != nil {
+		return nil, err
+	}
+	redisClient, err := NewRedisConfig(cfg, logger)
+	if err != nil {
+		_ = sqlxDB.Close()
+		return nil, err
+	}
 	redisOpt := provideAsynqRedisOpt(cfg)
 	taskDistributor := provideTaskDistributor(redisOpt)
 	tm := provideTransactionManager(sqlxDB, logger)
