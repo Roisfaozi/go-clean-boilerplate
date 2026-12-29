@@ -364,9 +364,12 @@ func SetupStdRouter(
 	mux.Handle("GET /api/v1/audit-logs/export-async", adminChain(auditModule.AuditController.HTTPExportAsync))
 
 	// 13. Stats Routes
-	mux.Handle("GET /api/v1/stats/summary", authChain(statsModule.StatsController.HTTPSummary))
-	mux.Handle("GET /api/v1/stats/activity", authChain(statsModule.StatsController.HTTPActivity))
-	mux.Handle("GET /api/v1/stats/insights", authChain(statsModule.StatsController.HTTPInsights))
+	mux.Handle("GET /api/v1/stats/summary", tenantChain(statsModule.StatsController.HTTPSummary))
+	mux.Handle("GET /api/v1/stats/activity", tenantChain(statsModule.StatsController.HTTPActivity))
+	mux.Handle("GET /api/v1/stats/insights", tenantChain(statsModule.StatsController.HTTPInsights))
+	mux.Handle("GET /api/v1/stats/platform/summary", adminChain(statsModule.StatsController.HTTPPlatformSummary))
+	mux.Handle("GET /api/v1/stats/platform/activity", adminChain(statsModule.StatsController.HTTPPlatformActivity))
+	mux.Handle("GET /api/v1/stats/platform/insights", adminChain(statsModule.StatsController.HTTPPlatformInsights))
 
 	var rootHandler http.Handler = mux
 	if globalMemoryLimiter != nil {

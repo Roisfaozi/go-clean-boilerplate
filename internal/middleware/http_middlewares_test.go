@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,14 +17,15 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/mocking"
 	apiKeyModel "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/api_key/model"
 	apiKeyMocks "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/api_key/test/mocks"
-	authModel "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/auth/model"
 	authMocks "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/auth/test/mocks"
+	authUsecase "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/auth/usecase"
 	orgEntity "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/organization/entity"
 	orgMocks "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/organization/test/mocks"
 	userEntity "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/user/entity"
 	userMocks "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/user/test/mocks"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/constants"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/database"
+	"github.com/Roisfaozi/go-clean-boilerplate/pkg/exception"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/jwt"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/telemetry"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/ws"
@@ -266,9 +268,10 @@ func TestHTTPCORSMiddleware(t *testing.T) {
 
 func TestHTTPCSRFMiddleware(t *testing.T) {
 	log := newDiscardLogger()
-	h := HTTPCSRFMiddleware(log)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-	}))
+	})
+	h := HTTPCSRFMiddleware(log)(okHandler)
 
 	t.Run("safe method GET bypasses CSRF", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/users/me", nil)
@@ -277,23 +280,83 @@ func TestHTTPCSRFMiddleware(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code)
 	})
 
-	t.Run("Bearer auth bypasses CSRF", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/projects", nil)
-		req.Header.Set("Authorization", "Bearer token")
+	t.Run("unvalidated raw Authorization header cannot bypass CSRF", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+		req.Header.Set("Authorization", "Bearer forged-or-dummy")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusForbidden, w.Code)
+	})
+
+	t.Run("unvalidated raw X-API-Key header cannot bypass CSRF", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+		req.Header.Set("X-API-Key", "sk_live_unvalidated")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusForbidden, w.Code)
+	})
+
+	t.Run("validated Bearer auth through AuthMiddleware bypasses CSRF", func(t *testing.T) {
+		mockAuthUC := authMocks.NewMockAuthUseCase(t)
+		authMw := NewAuthMiddleware(mockAuthUC, log, mocking.NewMockTicketManager(t))
+		claims := &jwt.Claims{UserID: "u-1", SessionID: "s-1", Role: "role:user", Username: "alice"}
+		mockAuthUC.On("ValidateAccessToken", mock.Anything, "valid-bearer").Return(claims, nil).Once()
+
+		chain := delivery.Chain(okHandler, authMw.HTTPValidateToken(), HTTPCSRFMiddleware(log))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/projects", nil)
+		req.Header.Set("Authorization", "Bearer valid-bearer")
+		w := httptest.NewRecorder()
+		chain.ServeHTTP(w, req)
 		assert.Equal(t, http.StatusOK, w.Code)
 	})
 
-	t.Run("API key header bypasses CSRF", func(t *testing.T) {
+	t.Run("validated API key through APIKeyMiddleware bypasses CSRF", func(t *testing.T) {
+		mockAPIKeyUC := new(apiKeyMocks.MockApiKeyUseCase)
+		apiKeyMw := NewAPIKeyMiddleware(mockAPIKeyUC, nil, log)
+		mockAPIKeyUC.On("Authenticate", mock.Anything, "sk_live_valid").Return(&apiKeyModel.ApiKeyIdentity{
+			ApiKeyID:       "ak-1",
+			UserID:         "u-1",
+			OrganizationID: "org-1",
+			Username:       "bot",
+			Scopes:         []string{"project:manage"},
+		}, nil).Once()
+
+		chain := delivery.Chain(okHandler, apiKeyMw.HTTPAuthenticate(), HTTPCSRFMiddleware(log))
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/projects", nil)
-		req.Header.Set("X-API-Key", "sk_live_test")
+		req.Header.Set("X-API-Key", "sk_live_valid")
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, req)
+		chain.ServeHTTP(w, req)
 		assert.Equal(t, http.StatusOK, w.Code)
 	})
 
-	t.Run("matching cookie and header passes CSRF", func(t *testing.T) {
+	t.Run("dummy Authorization header falling back to cookie still requires CSRF", func(t *testing.T) {
+		mockAuthUC := authMocks.NewMockAuthUseCase(t)
+		authMw := NewAuthMiddleware(mockAuthUC, log, mocking.NewMockTicketManager(t))
+		claims := &jwt.Claims{UserID: "u-1", SessionID: "s-1", Role: "role:user", Username: "alice"}
+		mockAuthUC.On("ValidateAccessToken", mock.Anything, "cookie-jwt").Return(claims, nil).Twice()
+
+		chain := delivery.Chain(okHandler, authMw.HTTPValidateToken(), HTTPCSRFMiddleware(log))
+
+		// Without CSRF token -> 403 Forbidden even though Authorization header is non-empty
+		reqBlocked := httptest.NewRequest(http.MethodPost, "/api/v1/projects", nil)
+		reqBlocked.Header.Set("Authorization", "DummyHeaderValue")
+		reqBlocked.AddCookie(&http.Cookie{Name: "access_token", Value: "cookie-jwt"})
+		wBlocked := httptest.NewRecorder()
+		chain.ServeHTTP(wBlocked, reqBlocked)
+		assert.Equal(t, http.StatusForbidden, wBlocked.Code)
+
+		// With matching CSRF cookie + header -> 200 OK
+		reqAllowed := httptest.NewRequest(http.MethodPost, "/api/v1/projects", nil)
+		reqAllowed.Header.Set("Authorization", "DummyHeaderValue")
+		reqAllowed.AddCookie(&http.Cookie{Name: "access_token", Value: "cookie-jwt"})
+		reqAllowed.AddCookie(&http.Cookie{Name: "csrf_token", Value: "secret-csrf"})
+		reqAllowed.Header.Set("X-CSRF-Token", "secret-csrf")
+		wAllowed := httptest.NewRecorder()
+		chain.ServeHTTP(wAllowed, reqAllowed)
+		assert.Equal(t, http.StatusOK, wAllowed.Code)
+	})
+
+	t.Run("matching cookie and header passes CSRF on refresh", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
 		req.AddCookie(&http.Cookie{Name: "csrf_token", Value: "secret-csrf"})
 		req.Header.Set("X-CSRF-Token", "secret-csrf")
@@ -667,19 +730,19 @@ func TestHTTPIdempotencyMiddleware(t *testing.T) {
 func TestHTTPAuthMiddleware(t *testing.T) {
 	log := newDiscardLogger()
 
-	t.Run("valid Bearer token injects context", func(t *testing.T) {
+	t.Run("valid Bearer token performs single lookup and injects context", func(t *testing.T) {
 		mockAuthUC := authMocks.NewMockAuthUseCase(t)
 		mockTicket := mocking.NewMockTicketManager(t)
 		mw := NewAuthMiddleware(mockAuthUC, log, mockTicket)
 
 		claims := &jwt.Claims{UserID: "u-1", SessionID: "s-1", Role: "role:user", Username: "alice"}
-		mockAuthUC.On("ValidateAccessToken", "tok-1").Return(claims, nil)
-		mockAuthUC.On("Verify", mock.Anything, "u-1", "s-1").Return(&authModel.Auth{ID: "s-1"}, nil)
+		mockAuthUC.On("ValidateAccessToken", mock.Anything, "tok-1").Return(claims, nil).Once()
 
-		var gotUserID, gotMethod string
+		var gotUserID, gotMethod, gotSource string
 		h := mw.HTTPValidateToken()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotUserID, _ = delivery.GetContextString(r.Context(), delivery.UserIDKey)
 			gotMethod, _ = delivery.GetContextString(r.Context(), delivery.AuthMethodKey)
+			gotSource, _ = getValidatedAuthSource(r.Context())
 			w.WriteHeader(http.StatusOK)
 		}))
 
@@ -691,6 +754,8 @@ func TestHTTPAuthMiddleware(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code)
 		assert.Equal(t, "u-1", gotUserID)
 		assert.Equal(t, "jwt", gotMethod)
+		assert.Equal(t, authSourceBearer, gotSource)
+		mockAuthUC.AssertNotCalled(t, "Verify", mock.Anything, mock.Anything, mock.Anything)
 	})
 
 	t.Run("missing token returns 401", func(t *testing.T) {
@@ -726,9 +791,7 @@ func TestHTTPAuthMiddleware(t *testing.T) {
 		mockAuthUC := authMocks.NewMockAuthUseCase(t)
 		mw := NewAuthMiddleware(mockAuthUC, log, mocking.NewMockTicketManager(t))
 
-		claims := &jwt.Claims{UserID: "u-1", SessionID: "s-revoked", Role: "role:user", Username: "alice"}
-		mockAuthUC.On("ValidateAccessToken", "tok-rev").Return(claims, nil)
-		mockAuthUC.On("Verify", mock.Anything, "u-1", "s-revoked").Return(nil, nil)
+		mockAuthUC.On("ValidateAccessToken", mock.Anything, "tok-rev").Return(nil, authUsecase.ErrTokenRevoked).Once()
 
 		h := mw.HTTPValidateToken()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
@@ -739,6 +802,46 @@ func TestHTTPAuthMiddleware(t *testing.T) {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 		assert.Equal(t, http.StatusUnauthorized, w.Code)
+	})
+
+	t.Run("suspended or forbidden error returns 403", func(t *testing.T) {
+		mockAuthUC := authMocks.NewMockAuthUseCase(t)
+		mw := NewAuthMiddleware(mockAuthUC, log, mocking.NewMockTicketManager(t))
+
+		mockAuthUC.On("ValidateAccessToken", mock.Anything, "tok-susp").Return(nil, authUsecase.ErrAccountSuspended).Once()
+		mockAuthUC.On("ValidateAccessToken", mock.Anything, "tok-forb").Return(nil, exception.ErrForbidden).Once()
+
+		h := mw.HTTPValidateToken()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		for _, tok := range []string{"tok-susp", "tok-forb"} {
+			req := httptest.NewRequest(http.MethodGet, "/me", nil)
+			req.Header.Set("Authorization", "Bearer "+tok)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			assert.Equal(t, http.StatusForbidden, w.Code)
+		}
+	})
+
+	t.Run("redis unavailable or timeout returns 503 instead of 401", func(t *testing.T) {
+		mockAuthUC := authMocks.NewMockAuthUseCase(t)
+		mw := NewAuthMiddleware(mockAuthUC, log, mocking.NewMockTicketManager(t))
+
+		mockAuthUC.On("ValidateAccessToken", mock.Anything, "tok-redis-down").Return(nil, authUsecase.ErrSessionStoreUnavailable).Once()
+		mockAuthUC.On("ValidateAccessToken", mock.Anything, "tok-timeout").Return(nil, context.DeadlineExceeded).Once()
+
+		h := mw.HTTPValidateToken()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		for _, tok := range []string{"tok-redis-down", "tok-timeout"} {
+			req := httptest.NewRequest(http.MethodGet, "/me", nil)
+			req.Header.Set("Authorization", "Bearer "+tok)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+		}
 	})
 }
 
@@ -945,6 +1048,84 @@ func TestHTTPTenantMiddleware(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code)
 		assert.Equal(t, "org-acme", gotOrg)
 	})
+
+	t.Run("HTTPRequireOrganization rejects conflicting org sources with 400 and avoids blind resource id fallback", func(t *testing.T) {
+		mockOrgRepo := orgMocks.NewMockOrganizationRepository(t)
+		mockReader := orgMocks.NewMockIOrganizationReader(t)
+		mw := NewTenantMiddleware(mockOrgRepo, mockReader, log)
+
+		mockOrgRepo.On("FindBySlug", mock.Anything, "beta-slug").Return(&orgEntity.Organization{ID: "org-beta", Slug: "beta-slug"}, nil)
+		mockReader.On("ValidateMembership", mock.Anything, "org-alpha", "u-1").Return(true, nil)
+
+		h := mw.HTTPRequireOrganization()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		// 1. Header X-Organization-ID conflicts with context orgID (e.g., API key bound to org-alpha) -> 400
+		reqHeaderVsCtx := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
+		reqHeaderVsCtx.Header.Set(OrgIDHeader, "org-beta")
+		ctx := delivery.SetContextValue(reqHeaderVsCtx.Context(), delivery.UserIDKey, "u-1")
+		ctx = delivery.SetContextValue(ctx, delivery.OrganizationIDKey, "org-alpha")
+		ctx = database.SetOrganizationContext(ctx, "org-alpha")
+		w1 := httptest.NewRecorder()
+		h.ServeHTTP(w1, reqHeaderVsCtx.WithContext(ctx))
+		assert.Equal(t, http.StatusBadRequest, w1.Code)
+
+		// 2. Header X-Organization-ID conflicts with organization path {id} -> 400
+		reqHeaderVsPath := httptest.NewRequest(http.MethodPut, "/api/v1/organizations/org-beta", nil)
+		reqHeaderVsPath.Header.Set(OrgIDHeader, "org-alpha")
+		reqHeaderVsPath.SetPathValue("id", "org-beta")
+		reqHeaderVsPath = reqHeaderVsPath.WithContext(delivery.SetContextValue(reqHeaderVsPath.Context(), delivery.UserIDKey, "u-1"))
+		w2 := httptest.NewRecorder()
+		h.ServeHTTP(w2, reqHeaderVsPath)
+		assert.Equal(t, http.StatusBadRequest, w2.Code)
+
+		// 3. Header X-Organization-ID conflicts with resolved X-Organization-Slug -> 400
+		reqIDVsSlug := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
+		reqIDVsSlug.Header.Set(OrgIDHeader, "org-alpha")
+		reqIDVsSlug.Header.Set(OrgSlugHeader, "beta-slug")
+		reqIDVsSlug = reqIDVsSlug.WithContext(delivery.SetContextValue(reqIDVsSlug.Context(), delivery.UserIDKey, "u-1"))
+		w3 := httptest.NewRecorder()
+		h.ServeHTTP(w3, reqIDVsSlug)
+		assert.Equal(t, http.StatusBadRequest, w3.Code)
+
+		// 4. Non-org resource path /api/v1/projects/{id} WITHOUT org header must NOT treat project {id} as orgID -> 400
+		reqProjectNoHeader := httptest.NewRequest(http.MethodGet, "/api/v1/projects/proj-999", nil)
+		reqProjectNoHeader.SetPathValue("id", "proj-999")
+		reqProjectNoHeader = reqProjectNoHeader.WithContext(delivery.SetContextValue(reqProjectNoHeader.Context(), delivery.UserIDKey, "u-1"))
+		w4 := httptest.NewRecorder()
+		h.ServeHTTP(w4, reqProjectNoHeader)
+		assert.Equal(t, http.StatusBadRequest, w4.Code)
+
+		// 5. Non-org resource path /api/v1/projects/{id} WITH valid X-Organization-ID passes (no false conflict with project id) -> 200
+		reqProjectWithHeader := httptest.NewRequest(http.MethodGet, "/api/v1/projects/proj-999", nil)
+		reqProjectWithHeader.Header.Set(OrgIDHeader, "org-alpha")
+		reqProjectWithHeader.SetPathValue("id", "proj-999")
+		reqProjectWithHeader = reqProjectWithHeader.WithContext(delivery.SetContextValue(reqProjectWithHeader.Context(), delivery.UserIDKey, "u-1"))
+		w5 := httptest.NewRecorder()
+		h.ServeHTTP(w5, reqProjectWithHeader)
+		assert.Equal(t, http.StatusOK, w5.Code)
+
+		// 6. Duplicate conflicting X-Organization-ID headers -> 400
+		reqDupHeader := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
+		reqDupHeader.Header.Add(OrgIDHeader, "org-alpha")
+		reqDupHeader.Header.Add(OrgIDHeader, "org-beta")
+		reqDupHeader = reqDupHeader.WithContext(delivery.SetContextValue(reqDupHeader.Context(), delivery.UserIDKey, "u-1"))
+		wDup := httptest.NewRecorder()
+		h.ServeHTTP(wDup, reqDupHeader)
+		assert.Equal(t, http.StatusBadRequest, wDup.Code)
+
+		// 7. HTTPOptionalOrganization also rejects conflicting header vs context -> 400
+		hOpt := mw.HTTPOptionalOrganization()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		reqOptConflict := httptest.NewRequest(http.MethodGet, "/api/v1/users", nil)
+		reqOptConflict.Header.Set(OrgIDHeader, "org-beta")
+		reqOptConflict = reqOptConflict.WithContext(database.SetOrganizationContext(reqOptConflict.Context(), "org-alpha"))
+		w6 := httptest.NewRecorder()
+		hOpt.ServeHTTP(w6, reqOptConflict)
+		assert.Equal(t, http.StatusBadRequest, w6.Code)
+	})
 }
 
 func TestHTTPUserStatusMiddleware(t *testing.T) {
@@ -1105,7 +1286,7 @@ func TestHasRequiredScope(t *testing.T) {
 func TestHTTPMiddlewareEdgeCases(t *testing.T) {
 	log := newDiscardLogger()
 
-	t.Run("HTTPAuthMiddleware invalid header format, signature error, and verify DB error", func(t *testing.T) {
+	t.Run("HTTPAuthMiddleware invalid header format, signature error, and redis outage 503", func(t *testing.T) {
 		mockAuthUC := authMocks.NewMockAuthUseCase(t)
 		mw := NewAuthMiddleware(mockAuthUC, log, mocking.NewMockTicketManager(t))
 		h := mw.HTTPValidateToken()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1120,22 +1301,20 @@ func TestHTTPMiddlewareEdgeCases(t *testing.T) {
 		assert.Equal(t, http.StatusUnauthorized, wFmt.Code)
 
 		// Invalid signature -> 401
-		mockAuthUC.On("ValidateAccessToken", "bad-sig").Return(nil, errors.New("invalid signature"))
+		mockAuthUC.On("ValidateAccessToken", mock.Anything, "bad-sig").Return(nil, errors.New("invalid signature")).Once()
 		reqSig := httptest.NewRequest(http.MethodGet, "/me", nil)
 		reqSig.Header.Set("Authorization", "Bearer bad-sig")
 		wSig := httptest.NewRecorder()
 		h.ServeHTTP(wSig, reqSig)
 		assert.Equal(t, http.StatusUnauthorized, wSig.Code)
 
-		// Verify DB error -> 500
-		claims := &jwt.Claims{UserID: "u-err", SessionID: "s-err", Role: "role:user", Username: "bob"}
-		mockAuthUC.On("ValidateAccessToken", "tok-dberr").Return(claims, nil)
-		mockAuthUC.On("Verify", mock.Anything, "u-err", "s-err").Return(nil, errors.New("db down"))
+		// Redis outage -> 503 Service Unavailable (not 401/500)
+		mockAuthUC.On("ValidateAccessToken", mock.Anything, "tok-redis-err").Return(nil, authUsecase.ErrSessionStoreUnavailable).Once()
 		reqDB := httptest.NewRequest(http.MethodGet, "/me", nil)
-		reqDB.Header.Set("Authorization", "Bearer tok-dberr")
+		reqDB.Header.Set("Authorization", "Bearer tok-redis-err")
 		wDB := httptest.NewRecorder()
 		h.ServeHTTP(wDB, reqDB)
-		assert.Equal(t, http.StatusInternalServerError, wDB.Code)
+		assert.Equal(t, http.StatusServiceUnavailable, wDB.Code)
 	})
 
 	t.Run("HTTPAPIKeyMiddleware JWT bypass, RequireScopeAuto short path, and wildcard scope", func(t *testing.T) {

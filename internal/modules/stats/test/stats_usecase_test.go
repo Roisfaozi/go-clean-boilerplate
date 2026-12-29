@@ -7,6 +7,7 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/stats/model"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/stats/usecase"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/database"
+	"github.com/Roisfaozi/go-clean-boilerplate/pkg/exception"
 	_ "github.com/glebarez/go-sqlite"
 	"github.com/jmoiron/sqlx"
 	"github.com/sirupsen/logrus"
@@ -17,6 +18,7 @@ import (
 func setupStatsTest(t *testing.T) (*sqlx.DB, usecase.StatsUseCase) {
 	db, err := sqlx.Open("sqlite", ":memory:")
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
 	_, err = db.Exec(`
 		CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, organization_id TEXT, deleted_at INTEGER DEFAULT 0);
@@ -33,10 +35,47 @@ func setupStatsTest(t *testing.T) (*sqlx.DB, usecase.StatsUseCase) {
 	return db, uc
 }
 
-func TestStatsUseCase_GetDashboardSummary_Success(t *testing.T) {
+func TestStatsUseCase_TenantMethodsDenyByDefaultWithoutOrgContext(t *testing.T) {
+	_, uc := setupStatsTest(t)
+
+	summary, err := uc.GetDashboardSummary(context.Background())
+	assert.ErrorIs(t, err, exception.ErrForbidden)
+	assert.ErrorIs(t, err, database.ErrOrganizationContextRequired)
+	assert.Nil(t, summary)
+
+	activity, err := uc.GetDashboardActivity(context.Background(), 7)
+	assert.ErrorIs(t, err, exception.ErrForbidden)
+	assert.ErrorIs(t, err, database.ErrOrganizationContextRequired)
+	assert.Nil(t, activity)
+
+	insights, err := uc.GetSystemInsights(context.Background())
+	assert.ErrorIs(t, err, exception.ErrForbidden)
+	assert.ErrorIs(t, err, database.ErrOrganizationContextRequired)
+	assert.Nil(t, insights)
+}
+
+func TestStatsUseCase_PlatformMethodsDenyByDefaultWithoutPlatformAuth(t *testing.T) {
+	_, uc := setupStatsTest(t)
+
+	summary, err := uc.GetPlatformDashboardSummary(context.Background())
+	assert.ErrorIs(t, err, exception.ErrForbidden)
+	assert.ErrorIs(t, err, database.ErrPlatformReadUnauthorized)
+	assert.Nil(t, summary)
+
+	activity, err := uc.GetPlatformDashboardActivity(context.Background(), 7)
+	assert.ErrorIs(t, err, exception.ErrForbidden)
+	assert.ErrorIs(t, err, database.ErrPlatformReadUnauthorized)
+	assert.Nil(t, activity)
+
+	insights, err := uc.GetPlatformSystemInsights(context.Background())
+	assert.ErrorIs(t, err, exception.ErrForbidden)
+	assert.ErrorIs(t, err, database.ErrPlatformReadUnauthorized)
+	assert.Nil(t, insights)
+}
+
+func TestStatsUseCase_GetPlatformDashboardSummary_Success(t *testing.T) {
 	db, uc := setupStatsTest(t)
 
-	// Seed test data
 	db.MustExec(`INSERT INTO users (id, name, deleted_at) VALUES ('u1', 'Alice', 0)`)
 	db.MustExec(`INSERT INTO users (id, name, deleted_at) VALUES ('u2', 'Bob', 0)`)
 	db.MustExec(`INSERT INTO roles (id, name, deleted_at) VALUES ('r1', 'admin', 0)`)
@@ -46,7 +85,8 @@ func TestStatsUseCase_GetDashboardSummary_Success(t *testing.T) {
 	db.MustExec(`INSERT INTO organization_members (id) VALUES ('m1')`)
 	db.MustExec(`INSERT INTO organization_members (id) VALUES ('m2')`)
 
-	summary, err := uc.GetDashboardSummary(context.Background())
+	platformCtx := database.SetPlatformReadContext(context.Background(), true)
+	summary, err := uc.GetPlatformDashboardSummary(platformCtx)
 
 	assert.NoError(t, err)
 	assert.NotNil(t, summary)
@@ -59,7 +99,8 @@ func TestStatsUseCase_GetDashboardSummary_Success(t *testing.T) {
 func TestStatsUseCase_GetDashboardSummary_EmptyDB(t *testing.T) {
 	_, uc := setupStatsTest(t)
 
-	summary, err := uc.GetDashboardSummary(context.Background())
+	ctx := database.SetOrganizationContext(context.Background(), "org-1")
+	summary, err := uc.GetDashboardSummary(ctx)
 
 	assert.NoError(t, err)
 	assert.NotNil(t, summary)
@@ -69,25 +110,33 @@ func TestStatsUseCase_GetDashboardSummary_EmptyDB(t *testing.T) {
 	assert.Equal(t, int64(0), summary.TotalOrgMembers)
 }
 
-func TestStatsUseCase_GetDashboardSummary_WithOrgScope(t *testing.T) {
+func TestStatsUseCase_GetDashboardSummary_StrictOrgScopeExcludesNullAndOtherOrgs(t *testing.T) {
 	db, uc := setupStatsTest(t)
 
-	// Seed data (without org scoping column, scope is a no-op on base context)
-	db.MustExec(`INSERT INTO users (id, name, deleted_at) VALUES ('u1', 'Alice', 0)`)
+	db.MustExec(`INSERT INTO roles (id, name, organization_id, deleted_at) VALUES ('r-global', 'superadmin', NULL, 0)`)
+	db.MustExec(`INSERT INTO roles (id, name, organization_id, deleted_at) VALUES ('r-org1', 'org1-role', 'org-1', 0)`)
+	db.MustExec(`INSERT INTO roles (id, name, organization_id, deleted_at) VALUES ('r-org2', 'org2-role', 'org-2', 0)`)
+	db.MustExec(`INSERT INTO audit_logs (id, action, organization_id, created_at, deleted_at) VALUES ('a-null', 'LOGIN', NULL, 1000, 0)`)
+	db.MustExec(`INSERT INTO audit_logs (id, action, organization_id, created_at, deleted_at) VALUES ('a-org1', 'LOGIN', 'org-1', 1000, 0)`)
+	db.MustExec(`INSERT INTO audit_logs (id, action, organization_id, created_at, deleted_at) VALUES ('a-org2', 'LOGIN', 'org-2', 1000, 0)`)
+	db.MustExec(`INSERT INTO organization_members (id, organization_id, user_id, role_id) VALUES ('m1', 'org-1', 'u1', 'r-org1')`)
+	db.MustExec(`INSERT INTO organization_members (id, organization_id, user_id, role_id) VALUES ('m2', 'org-2', 'u2', 'r-org2')`)
 
 	ctx := database.SetOrganizationContext(context.Background(), "org-1")
 	summary, err := uc.GetDashboardSummary(ctx)
 
-	// Should not error - scope is applied gracefully
-	assert.NoError(t, err)
-	assert.NotNil(t, summary)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), summary.TotalUsers)
+	assert.Equal(t, int64(1), summary.TotalRoles)
+	assert.Equal(t, int64(1), summary.TotalAuditLogs)
+	assert.Equal(t, int64(1), summary.TotalOrgMembers)
 }
 
 func TestStatsUseCase_GetDashboardActivity_DefaultDays(t *testing.T) {
 	_, uc := setupStatsTest(t)
+	ctx := database.SetOrganizationContext(context.Background(), "org-1")
 
-	// days = 0 should default to 7
-	activity, err := uc.GetDashboardActivity(context.Background(), 0)
+	activity, err := uc.GetDashboardActivity(ctx, 0)
 
 	assert.NoError(t, err)
 	assert.NotNil(t, activity)
@@ -96,9 +145,9 @@ func TestStatsUseCase_GetDashboardActivity_DefaultDays(t *testing.T) {
 
 func TestStatsUseCase_GetDashboardActivity_NegativeDays(t *testing.T) {
 	_, uc := setupStatsTest(t)
+	ctx := database.SetOrganizationContext(context.Background(), "org-1")
 
-	// Negative days should default to 7
-	activity, err := uc.GetDashboardActivity(context.Background(), -5)
+	activity, err := uc.GetDashboardActivity(ctx, -5)
 
 	assert.NoError(t, err)
 	assert.NotNil(t, activity)
@@ -107,8 +156,9 @@ func TestStatsUseCase_GetDashboardActivity_NegativeDays(t *testing.T) {
 
 func TestStatsUseCase_GetDashboardActivity_CustomDays(t *testing.T) {
 	_, uc := setupStatsTest(t)
+	ctx := database.SetOrganizationContext(context.Background(), "org-1")
 
-	activity, err := uc.GetDashboardActivity(context.Background(), 14)
+	activity, err := uc.GetDashboardActivity(ctx, 14)
 
 	assert.NoError(t, err)
 	assert.NotNil(t, activity)
@@ -117,8 +167,9 @@ func TestStatsUseCase_GetDashboardActivity_CustomDays(t *testing.T) {
 
 func TestStatsUseCase_GetDashboardActivity_SingleDay(t *testing.T) {
 	_, uc := setupStatsTest(t)
+	ctx := database.SetOrganizationContext(context.Background(), "org-1")
 
-	activity, err := uc.GetDashboardActivity(context.Background(), 1)
+	activity, err := uc.GetDashboardActivity(ctx, 1)
 
 	assert.NoError(t, err)
 	assert.NotNil(t, activity)
@@ -128,13 +179,13 @@ func TestStatsUseCase_GetDashboardActivity_SingleDay(t *testing.T) {
 
 func TestStatsUseCase_GetDashboardActivity_PointsHaveDates(t *testing.T) {
 	_, uc := setupStatsTest(t)
+	ctx := database.SetOrganizationContext(context.Background(), "org-1")
 
-	activity, err := uc.GetDashboardActivity(context.Background(), 3)
+	activity, err := uc.GetDashboardActivity(ctx, 3)
 
 	assert.NoError(t, err)
 	require.Len(t, activity.Points, 3)
 
-	// All points should have non-empty dates
 	for _, point := range activity.Points {
 		assert.NotEmpty(t, point.Date)
 		assert.GreaterOrEqual(t, point.Audits, int64(0))
@@ -144,13 +195,13 @@ func TestStatsUseCase_GetDashboardActivity_PointsHaveDates(t *testing.T) {
 
 func TestStatsUseCase_GetDashboardActivity_PointsAreChronological(t *testing.T) {
 	_, uc := setupStatsTest(t)
+	ctx := database.SetOrganizationContext(context.Background(), "org-1")
 
-	activity, err := uc.GetDashboardActivity(context.Background(), 5)
+	activity, err := uc.GetDashboardActivity(ctx, 5)
 
 	assert.NoError(t, err)
 	require.Len(t, activity.Points, 5)
 
-	// Points should be in chronological order (oldest first, newest last)
 	for i := 1; i < len(activity.Points); i++ {
 		assert.Less(t, activity.Points[i-1].Date, activity.Points[i].Date,
 			"Points should be in chronological order")
@@ -159,8 +210,9 @@ func TestStatsUseCase_GetDashboardActivity_PointsAreChronological(t *testing.T) 
 
 func TestStatsUseCase_GetSystemInsights_Success(t *testing.T) {
 	_, uc := setupStatsTest(t)
+	ctx := database.SetOrganizationContext(context.Background(), "org-1")
 
-	insights, err := uc.GetSystemInsights(context.Background())
+	insights, err := uc.GetSystemInsights(ctx)
 
 	assert.NoError(t, err)
 	assert.NotNil(t, insights)

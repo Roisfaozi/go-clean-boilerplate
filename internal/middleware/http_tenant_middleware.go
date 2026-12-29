@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/delivery"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/organization/repository"
@@ -18,6 +19,11 @@ const (
 	OrgIDHeader = "X-Organization-ID"
 	// OrgSlugHeader is the header name for organization slug
 	OrgSlugHeader = "X-Organization-Slug"
+)
+
+var (
+	errConflictingOrganizationSource = errors.New("conflicting organization identifiers")
+	errOrganizationNotFound          = errors.New("organization not found")
 )
 
 // TenantMiddleware validates organization membership and sets org context.
@@ -46,6 +52,126 @@ func (m *TenantMiddleware) InvalidateMembershipCache(ctx context.Context, orgID,
 	return m.Reader.InvalidateMembershipCache(ctx, orgID, userID)
 }
 
+// isOrganizationResourcePath reports whether the URL path addresses an organization resource
+// whose first segment after "organizations" is an organization identifier rather than another resource.
+func isOrganizationResourcePath(urlPath string) bool {
+	parts := strings.Split(strings.Trim(urlPath, "/"), "/")
+	for i, part := range parts {
+		if part == "organizations" && i+1 < len(parts) {
+			next := parts[i+1]
+			return next != "" && next != "me" && next != "invitations"
+		}
+	}
+	return false
+}
+
+// extractPathOrganizationIdentifiers reads organization ID or slug only from explicit org path
+// parameters or organization resource routes, avoiding blind fallback from non-org {id} params.
+func extractPathOrganizationIdentifiers(r *http.Request) (orgID string, orgSlug string, err error) {
+	explicitID := strings.TrimSpace(r.PathValue("organization_id"))
+	altExplicitID := strings.TrimSpace(r.PathValue("orgId"))
+	if explicitID != "" && altExplicitID != "" && explicitID != altExplicitID {
+		return "", "", errConflictingOrganizationSource
+	}
+	if explicitID != "" {
+		orgID = explicitID
+	} else if altExplicitID != "" {
+		orgID = altExplicitID
+	}
+
+	if !isOrganizationResourcePath(r.URL.Path) {
+		return orgID, "", nil
+	}
+
+	if id := strings.TrimSpace(r.PathValue("id")); id != "" {
+		if id == "slug" {
+			if action := strings.TrimSpace(r.PathValue("action")); action != "" {
+				orgSlug = action
+			}
+		} else if id != "me" && id != "invitations" {
+			if orgID != "" && orgID != id {
+				return "", "", errConflictingOrganizationSource
+			}
+			orgID = id
+		}
+	}
+
+	if slug := strings.TrimSpace(r.PathValue("slug")); slug != "" {
+		if orgSlug != "" && orgSlug != slug {
+			return "", "", errConflictingOrganizationSource
+		}
+		orgSlug = slug
+	}
+
+	return orgID, orgSlug, nil
+}
+
+// resolveOrganizationID resolves organization ID across explicit sources (header, context, path, slug)
+// and rejects conflicting values with errConflictingOrganizationSource.
+func (m *TenantMiddleware) resolveOrganizationID(r *http.Request, allowUnresolvedSlug bool) (string, error) {
+	ctxDeliveryOrgID, _ := delivery.GetContextString(r.Context(), delivery.OrganizationIDKey)
+	ctxDeliveryOrgID = strings.TrimSpace(ctxDeliveryOrgID)
+	ctxDBOrgID := strings.TrimSpace(database.GetOrganizationID(r.Context()))
+
+	pathOrgID, pathOrgSlug, err := extractPathOrganizationIdentifiers(r)
+	if err != nil {
+		return "", err
+	}
+
+	candidates := make([]string, 0, len(r.Header.Values(OrgIDHeader))+3)
+	for _, v := range r.Header.Values(OrgIDHeader) {
+		candidates = append(candidates, strings.TrimSpace(v))
+	}
+	candidates = append(candidates, ctxDeliveryOrgID, ctxDBOrgID, pathOrgID)
+
+	resolvedOrgID := ""
+	for _, candidate := range candidates {
+		if candidate == "" {
+			continue
+		}
+		if resolvedOrgID != "" && resolvedOrgID != candidate {
+			return "", errConflictingOrganizationSource
+		}
+		resolvedOrgID = candidate
+	}
+
+	slugCandidates := make([]string, 0, len(r.Header.Values(OrgSlugHeader))+1)
+	for _, v := range r.Header.Values(OrgSlugHeader) {
+		slugCandidates = append(slugCandidates, strings.TrimSpace(v))
+	}
+	slugCandidates = append(slugCandidates, pathOrgSlug)
+
+	resolvedSlug := ""
+	for _, candidate := range slugCandidates {
+		if candidate == "" {
+			continue
+		}
+		if resolvedSlug != "" && resolvedSlug != candidate {
+			return "", errConflictingOrganizationSource
+		}
+		resolvedSlug = candidate
+	}
+
+	if resolvedSlug != "" {
+		org, err := m.OrgRepo.FindBySlug(r.Context(), resolvedSlug)
+		if err != nil || org == nil {
+			if resolvedOrgID != "" {
+				return "", errConflictingOrganizationSource
+			}
+			if allowUnresolvedSlug {
+				return "", nil
+			}
+			return "", errOrganizationNotFound
+		}
+		if resolvedOrgID != "" && resolvedOrgID != org.ID {
+			return "", errConflictingOrganizationSource
+		}
+		resolvedOrgID = org.ID
+	}
+
+	return resolvedOrgID, nil
+}
+
 // HTTPRequireOrganization enforces organization presence and tenant isolation for net/http.
 func (m *TenantMiddleware) HTTPRequireOrganization() delivery.Middleware {
 	return func(next http.Handler) http.Handler {
@@ -57,40 +183,22 @@ func (m *TenantMiddleware) HTTPRequireOrganization() delivery.Middleware {
 			}
 
 			allowDeleted := database.CanAccessDeletedOrganizations(r.Context())
-			orgID := r.Header.Get(OrgIDHeader)
-			orgSlug := r.Header.Get(OrgSlugHeader)
-			if orgID == "" {
-				orgID, _ = delivery.GetContextString(r.Context(), delivery.OrganizationIDKey)
-			}
-			if orgID == "" {
-				if id := r.PathValue("id"); id != "" {
-					if id == "slug" {
-						if action := r.PathValue("action"); action != "" && orgSlug == "" {
-							orgSlug = action
-						}
-					} else {
-						orgID = id
-					}
+			orgID, err := m.resolveOrganizationID(r, false)
+			if err != nil {
+				switch {
+				case errors.Is(err, errConflictingOrganizationSource):
+					response.WriteError(w, http.StatusBadRequest, err, "conflicting organization identifier")
+				case errors.Is(err, errOrganizationNotFound):
+					response.WriteError(w, http.StatusNotFound, err, "organization not found")
+				default:
+					response.WriteError(w, http.StatusBadRequest, err, "invalid organization identifier")
 				}
-			}
-			if orgSlug == "" {
-				if slug := r.PathValue("slug"); slug != "" {
-					orgSlug = slug
-				}
-			}
-
-			if orgID == "" && orgSlug == "" {
-				response.WriteError(w, http.StatusBadRequest, errors.New("organization ID or slug is required"), "missing organization identifier")
 				return
 			}
 
-			if orgID == "" && orgSlug != "" {
-				org, err := m.OrgRepo.FindBySlug(r.Context(), orgSlug)
-				if err != nil || org == nil {
-					response.WriteError(w, http.StatusNotFound, errors.New("organization not found"), "organization not found")
-					return
-				}
-				orgID = org.ID
+			if orgID == "" {
+				response.WriteError(w, http.StatusBadRequest, errors.New("organization ID or slug is required"), "missing organization identifier")
+				return
 			}
 
 			isMember, err := m.Reader.ValidateMembership(r.Context(), orgID, userID)
@@ -115,18 +223,19 @@ func (m *TenantMiddleware) HTTPRequireOrganization() delivery.Middleware {
 	}
 }
 
-// HTTPOptionalOrganization injects organization context if present in header without requiring it.
+// HTTPOptionalOrganization injects organization context if present without requiring it,
+// while still rejecting conflicting organization identifiers with HTTP 400.
 func (m *TenantMiddleware) HTTPOptionalOrganization() delivery.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			orgID := r.Header.Get(OrgIDHeader)
-			orgSlug := r.Header.Get(OrgSlugHeader)
-
-			if orgID == "" && orgSlug != "" {
-				org, err := m.OrgRepo.FindBySlug(r.Context(), orgSlug)
-				if err == nil && org != nil {
-					orgID = org.ID
+			orgID, err := m.resolveOrganizationID(r, true)
+			if err != nil {
+				if errors.Is(err, errConflictingOrganizationSource) {
+					response.WriteError(w, http.StatusBadRequest, err, "conflicting organization identifier")
+					return
 				}
+				response.WriteError(w, http.StatusBadRequest, err, "invalid organization identifier")
+				return
 			}
 
 			if orgID != "" {

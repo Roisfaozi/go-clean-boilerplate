@@ -24,6 +24,7 @@ import (
 	userUseCase "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/user/usecase"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/webhook"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker"
+	"github.com/Roisfaozi/go-clean-boilerplate/pkg/database"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/jwt"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/sse"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/sso"
@@ -326,8 +327,9 @@ func startMetricsBroadcaster(
 				lastCount = currentCount
 
 				reqCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
-				sysStats, err := statsModule.UseCase.GetSystemInsights(reqCtx)
-				summary, _ := statsModule.UseCase.GetDashboardSummary(reqCtx)
+				platformCtx := database.SetPlatformReadContext(reqCtx, true)
+				sysStats, err := statsModule.UseCase.GetPlatformSystemInsights(platformCtx)
+				summary, _ := statsModule.UseCase.GetPlatformDashboardSummary(platformCtx)
 				cancel()
 
 				if err != nil || summary == nil {
