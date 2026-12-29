@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -189,6 +190,8 @@ func SetupStdRouter(
 
 	// 1. Health, Docs & System
 	mux.Handle("GET /api/v1/health", systemChain(GetStdHealth(db, redisClient)))
+	mux.Handle("GET /api/v1/health/live", systemChain(GetStdHealthLive()))
+	mux.Handle("GET /api/v1/health/ready", systemChain(GetStdHealthReady(db, redisClient)))
 
 	swaggerHandler := SwaggerHandler()
 	mux.Handle("GET /api/v1/docs", systemChain(swaggerHandler))
@@ -383,14 +386,74 @@ func SetupStdRouter(
 	return rootHandler
 }
 
+const healthCheckTimeout = 2 * time.Second
+
+// GetStdHealthLive returns an http.HandlerFunc that always responds 200 OK
+// to signal process liveness without touching external dependencies.
+func GetStdHealthLive() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		response.WriteJSON(w, http.StatusOK, map[string]any{
+			"status": "OK",
+		})
+	}
+}
+
+// GetStdHealthReady returns an http.HandlerFunc that pings mandatory dependencies
+// (MySQL and Redis) with a short timeout and returns 503 if any check fails.
+func GetStdHealthReady(db *sqlx.DB, redisClient *redis.Client) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
+		defer cancel()
+
+		ready := true
+		details := make(map[string]string, 2)
+
+		if db == nil {
+			ready = false
+			details["mysql"] = "DOWN"
+		} else if err := db.PingContext(ctx); err != nil {
+			ready = false
+			details["mysql"] = "DOWN"
+		} else {
+			details["mysql"] = "UP"
+		}
+
+		if redisClient == nil {
+			ready = false
+			details["redis"] = "DOWN"
+		} else if err := redisClient.Ping(ctx).Err(); err != nil {
+			ready = false
+			details["redis"] = "DOWN"
+		} else {
+			details["redis"] = "UP"
+		}
+
+		if !ready {
+			response.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status":  "DEGRADED",
+				"details": details,
+			})
+			return
+		}
+
+		response.WriteJSON(w, http.StatusOK, map[string]any{
+			"status":  "OK",
+			"details": details,
+		})
+	}
+}
+
 // GetStdHealth returns http.HandlerFunc checking MySQL and Redis connectivity.
 func GetStdHealth(db *sqlx.DB, redisClient *redis.Client) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
+		defer cancel()
+
 		status := "OK"
 		details := make(map[string]string)
 
 		if db != nil {
-			if err := db.PingContext(r.Context()); err != nil {
+			if err := db.PingContext(ctx); err != nil {
 				status = "DEGRADED"
 				details["mysql"] = "DOWN"
 			} else {
@@ -399,7 +462,7 @@ func GetStdHealth(db *sqlx.DB, redisClient *redis.Client) http.HandlerFunc {
 		}
 
 		if redisClient != nil {
-			if err := redisClient.Ping(r.Context()).Err(); err != nil {
+			if err := redisClient.Ping(ctx).Err(); err != nil {
 				status = "DEGRADED"
 				details["redis"] = "DOWN"
 			} else {
