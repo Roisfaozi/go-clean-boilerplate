@@ -221,6 +221,18 @@ func (ctrl *OrganizationController) HTTPDeleteOrganization(w http.ResponseWriter
 }
 
 // HTTPRestoreOrganization restores a soft-deleted organization.
+// @Summary      Restore organization
+// @Description  Restores a soft-deleted organization (superadmin only)
+// @Tags         organizations
+// @Security     BearerAuth
+// @Produce      json
+// @Param        id  path      string  true  "Organization ID"
+// @Success      200 {object}  response.SwaggerSuccessResponseWrapper{data=model.OrganizationResponse}
+// @Failure      401 {object}  response.SwaggerErrorResponseWrapper  "Unauthorized"
+// @Failure      403 {object}  response.SwaggerErrorResponseWrapper  "Forbidden (superadmin only)"
+// @Failure      404 {object}  response.SwaggerErrorResponseWrapper  "Organization not found"
+// @Failure      500 {object}  response.SwaggerErrorResponseWrapper  "Internal server error"
+// @Router       /organizations/{id}/restore [post]
 func (ctrl *OrganizationController) HTTPRestoreOrganization(w http.ResponseWriter, r *http.Request) {
 	orgID := r.PathValue("id")
 	userID, ok := delivery.GetContextString(r.Context(), delivery.UserIDKey)
@@ -249,6 +261,19 @@ func (ctrl *OrganizationController) HTTPRestoreOrganization(w http.ResponseWrite
 }
 
 // HTTPHardDeleteOrganization permanently deletes a previously soft-deleted organization.
+// @Summary      Hard delete organization
+// @Description  Permanently deletes a previously soft-deleted organization (superadmin only)
+// @Tags         organizations
+// @Security     BearerAuth
+// @Produce      json
+// @Param        id  path      string  true  "Organization ID"
+// @Success      200 {object}  response.SwaggerSuccessResponseWrapper
+// @Failure      400 {object}  response.SwaggerErrorResponseWrapper  "Organization must be soft-deleted before hard delete"
+// @Failure      401 {object}  response.SwaggerErrorResponseWrapper  "Unauthorized"
+// @Failure      403 {object}  response.SwaggerErrorResponseWrapper  "Forbidden (superadmin only)"
+// @Failure      404 {object}  response.SwaggerErrorResponseWrapper  "Organization not found"
+// @Failure      500 {object}  response.SwaggerErrorResponseWrapper  "Internal server error"
+// @Router       /organizations/{id}/hard [delete]
 func (ctrl *OrganizationController) HTTPHardDeleteOrganization(w http.ResponseWriter, r *http.Request) {
 	orgID := r.PathValue("id")
 	userID, ok := delivery.GetContextString(r.Context(), delivery.UserIDKey)

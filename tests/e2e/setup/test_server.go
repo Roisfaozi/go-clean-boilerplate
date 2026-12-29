@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,18 +24,38 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/fx"
 	"golang.org/x/crypto/bcrypt"
 )
 
 type TestServer struct {
-	Server    *httptest.Server
-	DB        *sqlx.DB
-	Redis     *redis.Client
-	Enforcer  usecase.IEnforcer
-	Scheduler *worker.Scheduler
-	Processor worker.TaskProcessor
-	BaseURL   string
-	Client    *TestClient
+	Server      *httptest.Server
+	DB          *sqlx.DB
+	Redis       *redis.Client
+	Enforcer    usecase.IEnforcer
+	Scheduler   *worker.Scheduler
+	Processor   worker.TaskProcessor
+	BaseURL     string
+	Client      *TestClient
+	fxApp       *fx.App
+	cleanupOnce sync.Once
+}
+
+func startFxTestApplication(t *testing.T, cfg *config.AppConfig) (*config.Application, *fx.App) {
+	t.Helper()
+
+	var app *config.Application
+	fxApp := fx.New(
+		config.CoreFxModule,
+		fx.NopLogger,
+		fx.Supply(cfg),
+		fx.Populate(&app),
+	)
+
+	startCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, fxApp.Start(startCtx))
+	return app, fxApp
 }
 
 func SetupTestServer(t *testing.T) *TestServer {
@@ -98,6 +119,9 @@ func SetupTestServer(t *testing.T) *TestServer {
 		RateLimit: config.RateLimitConfig{
 			Enabled: false,
 		},
+		Worker: config.WorkerConfig{
+			SchedulerEnabled: true,
+		},
 		Storage: config.StorageConfig{
 			Driver: "local",
 			Local: struct {
@@ -110,21 +134,12 @@ func SetupTestServer(t *testing.T) *TestServer {
 		},
 	}
 
-	app, err := config.NewApplication(cfg)
-	require.NoError(t, err)
-
-	// In E2E tests, the processor is started automatically by NewApplication
-	// in a goroutine. However, the scheduler is NOT.
-	go func() {
-		if err := app.Scheduler.Start(); err != nil {
-			t.Logf("Scheduler error: %v", err)
-		}
-	}()
+	app, fxApp := startFxTestApplication(t, cfg)
 
 	server := httptest.NewServer(app.Server.Handler)
 	client := NewTestClient(server.URL)
 
-	return &TestServer{
+	ts := &TestServer{
 		Server:    server,
 		DB:        env.DB,
 		Redis:     env.Redis,
@@ -133,7 +148,10 @@ func SetupTestServer(t *testing.T) *TestServer {
 		Processor: app.TaskProcessor,
 		BaseURL:   server.URL,
 		Client:    client,
+		fxApp:     fxApp,
 	}
+	t.Cleanup(ts.Cleanup)
+	return ts
 }
 
 func SetupTusTestServer(t *testing.T) *TestServer {
@@ -194,6 +212,7 @@ func SetupTusTestServer(t *testing.T) *TestServer {
 			FromEmail:  "no-reply@nexusos.dev",
 		},
 		RateLimit: config.RateLimitConfig{Enabled: false},
+		Worker:    config.WorkerConfig{SchedulerEnabled: true},
 		Storage: config.StorageConfig{
 			Driver: "s3",
 			S3: struct {
@@ -234,19 +253,12 @@ func SetupTusTestServer(t *testing.T) *TestServer {
 	})
 	require.NoError(t, err)
 
-	app, err := config.NewApplication(cfg)
-	require.NoError(t, err)
-
-	go func() {
-		if err := app.Scheduler.Start(); err != nil {
-			t.Logf("Scheduler error: %v", err)
-		}
-	}()
+	app, fxApp := startFxTestApplication(t, cfg)
 
 	server := httptest.NewServer(app.Server.Handler)
 	client := NewTestClient(server.URL)
 
-	return &TestServer{
+	ts := &TestServer{
 		Server:    server,
 		DB:        env.DB,
 		Redis:     env.Redis,
@@ -255,19 +267,30 @@ func SetupTusTestServer(t *testing.T) *TestServer {
 		Processor: app.TaskProcessor,
 		BaseURL:   server.URL,
 		Client:    client,
+		fxApp:     fxApp,
 	}
+	t.Cleanup(ts.Cleanup)
+	return ts
 }
 
 func (s *TestServer) Cleanup() {
-	if s.Scheduler != nil {
-		s.Scheduler.Shutdown()
-	}
-	if s.Processor != nil {
-		s.Processor.Shutdown()
-	}
-	if s.Server != nil {
-		s.Server.Close()
-	}
+	s.cleanupOnce.Do(func() {
+		if s.Server != nil {
+			s.Server.Close()
+		}
+		if s.fxApp != nil {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = s.fxApp.Stop(stopCtx)
+			return
+		}
+		if s.Scheduler != nil {
+			s.Scheduler.Shutdown()
+		}
+		if s.Processor != nil {
+			s.Processor.Shutdown()
+		}
+	})
 }
 
 func CreateAdminAndLogin(t *testing.T, server *TestServer) string {

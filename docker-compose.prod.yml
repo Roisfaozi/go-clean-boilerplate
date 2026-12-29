@@ -47,6 +47,7 @@ services:
       - OTEL_COLLECTOR_URL=${OTEL_COLLECTOR_URL:-localhost:4317}
       - SERVER_TRUSTED_PROXIES=${SERVER_TRUSTED_PROXIES}
       - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS}
+      - WORKER_SCHEDULER_ENABLED=${BLUE_WORKER_SCHEDULER_ENABLED:-true}
     networks:
       - app_network
     healthcheck:
@@ -89,6 +90,7 @@ services:
       - OTEL_COLLECTOR_URL=${OTEL_COLLECTOR_URL:-localhost:4317}
       - SERVER_TRUSTED_PROXIES=${SERVER_TRUSTED_PROXIES}
       - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS}
+      - WORKER_SCHEDULER_ENABLED=${GREEN_WORKER_SCHEDULER_ENABLED:-false}
     networks:
       - app_network
     healthcheck:

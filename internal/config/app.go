@@ -319,7 +319,13 @@ func provideTaskProcessor(
 	return processor
 }
 
-func provideScheduler(redisOpt asynq.RedisClientOpt, logger *logrus.Logger) *worker.Scheduler {
+func provideScheduler(cfg *AppConfig, redisOpt asynq.RedisClientOpt, logger *logrus.Logger) *worker.Scheduler {
+	if cfg != nil && !cfg.Worker.SchedulerEnabled {
+		if logger != nil {
+			logger.Info("Scheduler disabled via worker.scheduler_enabled=false")
+		}
+		return nil
+	}
 	scheduler := worker.NewScheduler(redisOpt, logger)
 	scheduler.RegisterScheduledTasks()
 	return scheduler
@@ -507,171 +513,7 @@ func provideApplication(p applicationParams) *Application {
 	}
 }
 
-// NewApplication constructs an Application using the same shared constructors as CoreFxModule
-// and starts background loops expected by direct callers (such as E2E tests).
-func NewApplication(cfg *AppConfig) (*Application, error) {
-	logger := NewLogrus(cfg)
-	configureCircuitBreaker(cfg)
-	tracerShutdown := provideTracerShutdown(cfg, logger)
-	validate := NewValidator()
-	sqlxDB, err := NewSQLXDatabase(cfg, logger)
-	if err != nil {
-		return nil, err
-	}
-	redisClient, err := NewRedisConfig(cfg, logger)
-	if err != nil {
-		_ = sqlxDB.Close()
-		return nil, err
-	}
-	redisOpt := provideAsynqRedisOpt(cfg)
-	taskDistributor := provideTaskDistributor(redisOpt)
-	tm := provideTransactionManager(sqlxDB, logger)
-	jwtManager := provideJWTManager(cfg)
-	presenceManager := providePresenceManager(redisClient, logger)
-	ticketManager := provideTicketManager(redisClient)
-	wsManager := provideWebSocketManager(logger, redisClient, presenceManager)
-	sseManager := provideSSEManager(logger)
-
-	registerPrometheusCollectors(cfg, sqlxDB, sseManager, wsManager, logger)
-
-	enforcer, err := provideTransactionalEnforcer(cfg, sqlxDB, logger)
-	if err != nil {
-		return nil, err
-	}
-
-	storageProvider, err := provideStorageProvider(cfg, logger)
-	if err != nil {
-		return nil, err
-	}
-
-	ssoProviders := initSSOProviders(cfg)
-
-	roleRepo := provideRoleRepository(sqlxDB, logger)
-	organizationRepo := provideOrganizationRepository(sqlxDB, redisClient)
-	auditMod := provideAuditModule(sqlxDB, logger, validate, wsManager, taskDistributor)
-	authMod := provideAuthModule(authModuleParams{
-		Cfg:             cfg,
-		JWTManager:      jwtManager,
-		DB:              sqlxDB,
-		Redis:           redisClient,
-		Logger:          logger,
-		Validate:        validate,
-		TM:              tm,
-		WSManager:       wsManager,
-		SSEManager:      sseManager,
-		Enforcer:        enforcer,
-		AuditMod:        auditMod,
-		TaskDistributor: taskDistributor,
-		OrgRepo:         organizationRepo,
-		TicketManager:   ticketManager,
-		SSOProviders:    ssoProviders,
-	})
-	webhookMod := provideWebhookModule(sqlxDB, logger, validate, taskDistributor)
-	userMod := provideUserModule(userModuleParams{
-		DB:              sqlxDB,
-		Logger:          logger,
-		Validate:        validate,
-		TM:              tm,
-		Enforcer:        enforcer,
-		AuditMod:        auditMod,
-		AuthMod:         authMod,
-		WebhookMod:      webhookMod,
-		StorageProvider: storageProvider,
-	})
-	apiKeyMod := provideAPIKeyModule(sqlxDB, userMod, redisClient, logger, validate)
-	accessMod := provideAccessModule(sqlxDB, logger, validate)
-	permissionMod := providePermissionModule(enforcer, validate, logger, roleRepo, userMod, accessMod, auditMod)
-	roleMod := provideRoleModule(sqlxDB, logger, validate, tm, permissionMod)
-	statsMod := provideStatsModule(sqlxDB, logger)
-	projectMod := provideProjectModule(sqlxDB, validate)
-	orgMod := provideOrganizationModule(organizationModuleParams{
-		Cfg:             cfg,
-		DB:              sqlxDB,
-		Redis:           redisClient,
-		TaskDistributor: taskDistributor,
-		UserMod:         userMod,
-		Logger:          logger,
-		Validate:        validate,
-		TM:              tm,
-		Enforcer:        enforcer,
-		PresenceManager: presenceManager,
-		RoleRepo:        roleRepo,
-	})
-	logger.Info("Application modules initialized.")
-
-	broadcaster := provideMetricsBroadcaster(wsManager, presenceManager, statsMod)
-	cleanupHandler := provideCleanupTaskHandler(authMod, userMod, auditMod, logger)
-	webhookHandler := provideWebhookHandler(webhookMod, redisClient, logger)
-	taskProcessor := provideTaskProcessor(cfg, redisOpt, redisClient, logger, cleanupHandler, webhookHandler, auditMod)
-	scheduler := provideScheduler(redisOpt, logger)
-
-	authMiddleware := provideAuthMiddleware(authMod, logger, ticketManager)
-	apiKeyMiddleware := provideAPIKeyMiddleware(apiKeyMod, userMod, logger)
-	tenantMiddleware := provideTenantMiddleware(orgMod, logger)
-	wsController := provideWebSocketController(cfg, logger, wsManager, userMod, enforcer)
-	logger.Info("Middleware initialized.")
-
-	tusHandler := provideTusHandler(cfg, logger, userMod, redisClient)
-	memoryRateLimiter := provideMemoryRateLimiter(cfg)
-
-	stdRouter := provideStdRouter(routerParams{
-		Cfg:               cfg,
-		Auth:              authMod,
-		User:              userMod,
-		Permission:        permissionMod,
-		Access:            accessMod,
-		Role:              roleMod,
-		Organization:      orgMod,
-		Audit:             auditMod,
-		Stats:             statsMod,
-		Project:           projectMod,
-		APIKey:            apiKeyMod,
-		Webhook:           webhookMod,
-		AuthMiddleware:    authMiddleware,
-		APIKeyMiddleware:  apiKeyMiddleware,
-		Enforcer:          enforcer,
-		TenantMiddleware:  tenantMiddleware,
-		WSController:      wsController,
-		SSEManager:        sseManager,
-		DB:                sqlxDB,
-		Redis:             redisClient,
-		TusHandler:        tusHandler,
-		MemoryRateLimiter: memoryRateLimiter,
-		Logger:            logger,
-	})
-	httpServer := provideHTTPServer(cfg, stdRouter, logger)
-
-	app := provideApplication(applicationParams{
-		Server:            httpServer,
-		DB:                sqlxDB,
-		Redis:             redisClient,
-		Log:               logger,
-		Enforcer:          enforcer,
-		TaskDistributor:   taskDistributor,
-		TaskProcessor:     taskProcessor,
-		Scheduler:         scheduler,
-		TracerShutdown:    tracerShutdown,
-		StorageProvider:   storageProvider,
-		WSManager:         wsManager,
-		SSEManager:        sseManager,
-		Broadcaster:       broadcaster,
-		MemoryRateLimiter: memoryRateLimiter,
-	})
-
-	if memoryRateLimiter != nil {
-		memoryRateLimiter.StartCleanup(context.Background(), time.Minute, 3*time.Minute)
-	}
-	go wsManager.Run()
-	app.BroadcasterCancel = broadcaster.Start()
-	go func() {
-		logger.Info("Starting Background Worker Processor...")
-		if err := taskProcessor.Start(); err != nil {
-			logger.Errorf("Failed to start worker processor: %v", err)
-		}
-	}()
-
-	return app, nil
-}
+// CoreFxModule is the single composition root for constructing and running Application.
 
 func isStrictCasbinEnv(appEnv string) bool {
 	switch strings.ToLower(strings.TrimSpace(appEnv)) {
