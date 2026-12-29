@@ -1,0 +1,62 @@
+name: CD - Frontend Web (Manual)
+
+# Manual trigger only: no automatic push or workflow_run triggers because this is a starter repository.
+# Container image build and SSH deploy can be added once deploy/Dockerfile.web and target servers are configured.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target Environment"
+        required: true
+        default: "staging"
+        type: choice
+        options:
+          - staging
+          - production
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-web-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  package-web:
+    name: Build & Package Web (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 11.20.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v6.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build web app
+        run: pnpm --filter casbin-web build
+        env:
+          CI: true
+          NEXT_TELEMETRY_DISABLED: 1
+
+      - name: Upload web build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-build-${{ inputs.environment }}
+          path: |
+            apps/web/.next
+            apps/web/public/sw.js
+          retention-days: 7

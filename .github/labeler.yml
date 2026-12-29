@@ -6,29 +6,57 @@ backend:
           - 'internal/**'
           - 'pkg/**'
           - 'cmd/**'
+          - 'tests/**'
           - 'go.mod'
           - 'go.sum'
           - 'Makefile'
+          - '.github/workflows/ci-api.yml'
 
 frontend:web:
   - changed-files:
-      - any-glob-to-any-file: 'apps/web/**'
+      - any-glob-to-any-file:
+          - 'apps/web/**'
+          - '.github/workflows/ci-web.yml'
 
 frontend:client:
   - changed-files:
-      - any-glob-to-any-file: 'apps/client/**'
+      - any-glob-to-any-file:
+          - 'apps/client/**'
+          - '.github/workflows/ci-client.yml'
 
 packages:
   - changed-files:
-      - any-glob-to-any-file: 'packages/**'
+      - any-glob-to-any-file:
+          - 'packages/**'
+          - 'package.json'
+          - 'pnpm-lock.yaml'
+          - 'pnpm-workspace.yaml'
+          - 'biome.jsonc'
 
 database:
   - changed-files:
-      - any-glob-to-any-file: 'db/migrations/**'
+      - any-glob-to-any-file: 'db/**'
+
+deploy:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'deploy/**'
+          - 'docker-compose*.yml'
+          - '.github/workflows/ci-deploy.yml'
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'documentation/**'
+          - 'docs/**'
+          - '*.md'
 
 ci-cd:
   - changed-files:
-      - any-glob-to-any-file: '.github/workflows/**'
+      - any-glob-to-any-file:
+          - '.github/**'
+          - 'scripts/**'
+          - 'lefthook.yml'
 
 dependencies:
   - changed-files:
@@ -36,3 +64,4 @@ dependencies:
           - '**/package.json'
           - 'pnpm-lock.yaml'
           - 'go.mod'
+          - 'go.sum'

@@ -13,6 +13,9 @@ jobs:
     name: Auto Label PR
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
       - name: Apply labels based on file paths
         uses: actions/labeler@v5
         with:

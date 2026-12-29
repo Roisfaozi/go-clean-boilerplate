@@ -1,49 +1,62 @@
-name: Backend CI (Integration & Quality)
+name: CI - Backend API
 
 on:
   push:
-    branches: ["**"] # Run on all branches
-    tags: ["v*"] # Run on version tags
+    branches:
+      - dev
+      - staging
+      - stagging
+      - master
+    tags: ["v*"]
     paths:
+      - "cmd/**"
       - "internal/**"
       - "pkg/**"
-      - "cmd/**"
       - "tests/**"
       - "scripts/**"
       - "db/**"
       - "go.mod"
       - "go.sum"
       - "Makefile"
-      - "deploy/**"
-      - "docker-compose*.yml"
-      - ".github/workflows/ci.yml"
-      - ".github/workflows/cd-staging.yml"
-      - ".github/workflows/cd-production.yml"
+      - ".github/workflows/ci-api.yml"
   pull_request:
-    branches: ["**"] # Run on all PRs
+    types: [opened, synchronize, reopened]
+    branches:
+      - dev
+      - staging
+      - stagging
+      - master
     paths:
+      - "cmd/**"
       - "internal/**"
       - "pkg/**"
-      - "cmd/**"
       - "tests/**"
       - "scripts/**"
       - "db/**"
       - "go.mod"
       - "go.sum"
       - "Makefile"
-      - "deploy/**"
-      - "docker-compose*.yml"
-      - ".github/workflows/ci.yml"
-      - ".github/workflows/cd-staging.yml"
-      - ".github/workflows/cd-production.yml"
+      - ".github/workflows/ci-api.yml"
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   lint:
     name: Lint & Analysis
     runs-on: ubuntu-latest
+    if: |
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+        !startsWith(github.event.head_commit.message, 'Merge pull request') &&
+        !startsWith(github.event.head_commit.message, 'Merge branch') &&
+        !startsWith(github.event.head_commit.message, 'Merge ') &&
+        !startsWith(github.event.head_commit.message, 'merge:')
+      )
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -54,8 +67,8 @@ jobs:
           go-version: "1.26.0"
           cache: true
 
-      - name: Check time conventions
-        run: bash scripts/guard-time-conventions.sh
+      - name: Run Convention Guards
+        run: make guard
 
       - name: Run Linter
         uses: golangci/golangci-lint-action@v9.2.0
@@ -86,15 +99,34 @@ jobs:
           GOFLAGS: -p=2 -parallel=2
         run: make test-coverage
 
-      - name: Run race detector
-        run: go test -race -count=1 -timeout=15m ./pkg/... ./internal/config/... ./internal/middleware/... ./internal/router/... ./internal/worker/... ./internal/delivery/... ./internal/modules/...
-
       - name: Upload Unit Coverage
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-unit
+          name: coverage-api-unit
           path: coverage_unit.html
         if: always()
+
+  test-race:
+    name: Race Detector Tests
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.0"
+          cache: true
+
+      - name: Install dependencies
+        run: go mod download
+
+      - name: Run Tests with Race Detector
+        run: make test-race
+        env:
+          GOFLAGS: -p=2 -parallel=2
 
   test-integration:
     name: Integration Tests

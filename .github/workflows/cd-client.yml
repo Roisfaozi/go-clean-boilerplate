@@ -1,0 +1,59 @@
+name: CD - Frontend Client (Manual)
+
+# Manual trigger only: no automatic push or workflow_run triggers because this is a starter repository.
+# Container image build and SSH deploy can be added once target server infrastructure is configured.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target Environment"
+        required: true
+        default: "staging"
+        type: choice
+        options:
+          - staging
+          - production
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-client-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  package-client:
+    name: Build & Package Client (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 11.20.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v6.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build client app
+        run: pnpm --filter casbin-client build
+        env:
+          CI: true
+
+      - name: Upload client build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: client-build-${{ inputs.environment }}
+          path: apps/client/build
+          retention-days: 7

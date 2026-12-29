@@ -519,6 +519,11 @@ tidy:
 	@echo "Tidying dependencies..."
 	$(GOMOD) tidy
 
+# Run convention guards
+.PHONY: guard
+guard:
+	@bash ./scripts/guard-time-conventions.sh
+
 # Run linter (requires golangci-lint)
 .PHONY: lint
 lint:
