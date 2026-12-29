@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Roisfaozi/go-clean-boilerplate/internal/middleware"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/sse"
 	ws2 "github.com/Roisfaozi/go-clean-boilerplate/pkg/ws"
 	"github.com/sirupsen/logrus"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
+	"golang.org/x/time/rate"
 )
 
 func TestCoreFxModuleGraphValid(t *testing.T) {
@@ -298,4 +300,28 @@ func TestRegisterAppLifecycle_UnexpectedServeExitTriggersShutdown(t *testing.T) 
 	}
 
 	fxApp.RequireStop()
+}
+
+func TestRegisterAppLifecycle_MemoryRateLimiterStartAndStop(t *testing.T) {
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+
+	memLimiter := middleware.NewIPRateLimiter(rate.Limit(5), 10)
+	application := &Application{
+		Log:               logger,
+		memoryRateLimiter: memLimiter,
+	}
+
+	fxApp := fxtest.New(t,
+		fx.Supply(application, logger),
+		fx.Invoke(RegisterAppLifecycle),
+	)
+
+	fxApp.RequireStart()
+	fxApp.RequireStop()
+
+	// Stopping again after Fx OnStop must remain idempotent.
+	require.NotPanics(t, func() {
+		memLimiter.Stop()
+	})
 }

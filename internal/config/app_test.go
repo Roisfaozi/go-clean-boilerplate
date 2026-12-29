@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/Roisfaozi/go-clean-boilerplate/internal/middleware"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/sse"
 	ws2 "github.com/Roisfaozi/go-clean-boilerplate/pkg/ws"
 	"github.com/jmoiron/sqlx"
@@ -13,6 +14,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 )
 
 func TestIsStrictCasbinEnv(t *testing.T) {
@@ -85,6 +87,8 @@ func TestApplicationShutdownOrderAndIdempotency(t *testing.T) {
 	sseManager := sse.NewManager()
 	wsManager := ws2.NewWebSocketManager(NewDefaultWebSocketConfig().ToPkgConfig(), logger, nil, nil)
 	go wsManager.Run()
+	memLimiter := middleware.NewIPRateLimiter(rate.Limit(10), 20)
+	memLimiter.StartCleanup(context.Background(), 0, 0)
 
 	app := &Application{
 		Server: &http.Server{},
@@ -101,8 +105,9 @@ func TestApplicationShutdownOrderAndIdempotency(t *testing.T) {
 			events = append(events, "tracer:shutdown")
 			return nil
 		},
-		wsManager:  wsManager,
-		sseManager: sseManager,
+		wsManager:         wsManager,
+		sseManager:        sseManager,
+		memoryRateLimiter: memLimiter,
 	}
 
 	require.NoError(t, app.Shutdown(context.Background()))

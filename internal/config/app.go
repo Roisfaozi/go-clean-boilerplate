@@ -40,6 +40,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/tus/tusd/v2/pkg/handler"
 	"go.uber.org/fx"
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -63,10 +64,11 @@ type Application struct {
 	StorageProvider   storage.Provider
 	BroadcasterCancel context.CancelFunc
 
-	wsManager   *ws2.WebSocketManager
-	sseManager  *sse.Manager
-	broadcaster *MetricsBroadcaster
-	sseStopOnce sync.Once
+	wsManager         *ws2.WebSocketManager
+	sseManager        *sse.Manager
+	broadcaster       *MetricsBroadcaster
+	memoryRateLimiter *middleware.IPRateLimiter
+	sseStopOnce       sync.Once
 }
 
 func configureCircuitBreaker(cfg *AppConfig) {
@@ -360,45 +362,62 @@ func provideWebSocketController(
 	return ws2.NewWebSocketController(logger, wsManager, cfg.CORS.AllowedOrigins, userMod.UserRepo, enforcer)
 }
 
+func provideMemoryRateLimiter(cfg *AppConfig) *middleware.IPRateLimiter {
+	if cfg == nil || !cfg.RateLimit.Enabled || cfg.RateLimit.Store == "redis" {
+		return nil
+	}
+	rps := cfg.RateLimit.RPS
+	if rps <= 0 {
+		rps = 10.0
+	}
+	burst := cfg.RateLimit.Burst
+	if burst <= 0 {
+		burst = 20
+	}
+	return middleware.NewIPRateLimiter(rate.Limit(rps), burst)
+}
+
 type routerParams struct {
 	fx.In
 
-	Cfg              *AppConfig
-	Auth             *auth.AuthModule
-	User             *user.UserModule
-	Permission       *permission.PermissionModule
-	Access           *access.AccessModule
-	Role             *role.RoleModule
-	Organization     *organization.OrganizationModule
-	Audit            *audit.AuditModule
-	Stats            *stats.StatsModule
-	Project          *project.ProjectModule
-	APIKey           *api_key.ApiKeyModule
-	Webhook          *webhook.WebhookModule
-	AuthMiddleware   *middleware.AuthMiddleware
-	APIKeyMiddleware *middleware.APIKeyMiddleware
-	Enforcer         usecase.IEnforcer
-	TenantMiddleware *middleware.TenantMiddleware
-	WSController     *ws2.WebSocketController
-	SSEManager       *sse.Manager
-	DB               *sqlx.DB
-	Redis            *redis.Client
-	TusHandler       *handler.Handler
-	Logger           *logrus.Logger
+	Cfg               *AppConfig
+	Auth              *auth.AuthModule
+	User              *user.UserModule
+	Permission        *permission.PermissionModule
+	Access            *access.AccessModule
+	Role              *role.RoleModule
+	Organization      *organization.OrganizationModule
+	Audit             *audit.AuditModule
+	Stats             *stats.StatsModule
+	Project           *project.ProjectModule
+	APIKey            *api_key.ApiKeyModule
+	Webhook           *webhook.WebhookModule
+	AuthMiddleware    *middleware.AuthMiddleware
+	APIKeyMiddleware  *middleware.APIKeyMiddleware
+	Enforcer          usecase.IEnforcer
+	TenantMiddleware  *middleware.TenantMiddleware
+	WSController      *ws2.WebSocketController
+	SSEManager        *sse.Manager
+	DB                *sqlx.DB
+	Redis             *redis.Client
+	TusHandler        *handler.Handler
+	MemoryRateLimiter *middleware.IPRateLimiter
+	Logger            *logrus.Logger
 }
 
 func provideStdRouter(p routerParams) http.Handler {
 	stdRouterCfg := router.StdRouterConfig{
-		AllowedOrigins:   p.Cfg.CORS.AllowedOrigins,
-		TrustedProxies:   p.Cfg.Server.TrustedProxies,
-		RateLimitEnabled: p.Cfg.RateLimit.Enabled,
-		RateLimitRPS:     p.Cfg.RateLimit.RPS,
-		RateLimitBurst:   p.Cfg.RateLimit.Burst,
-		RateLimitStore:   p.Cfg.RateLimit.Store,
-		MetricsEnabled:   p.Cfg.Metrics.Enabled,
-		MetricsAuth:      p.Cfg.Metrics.AuthEnabled,
-		MetricsUser:      p.Cfg.Metrics.Username,
-		MetricsPass:      p.Cfg.Metrics.Password,
+		AllowedOrigins:    p.Cfg.CORS.AllowedOrigins,
+		TrustedProxies:    p.Cfg.Server.TrustedProxies,
+		RateLimitEnabled:  p.Cfg.RateLimit.Enabled,
+		RateLimitRPS:      p.Cfg.RateLimit.RPS,
+		RateLimitBurst:    p.Cfg.RateLimit.Burst,
+		RateLimitStore:    p.Cfg.RateLimit.Store,
+		MemoryRateLimiter: p.MemoryRateLimiter,
+		MetricsEnabled:    p.Cfg.Metrics.Enabled,
+		MetricsAuth:       p.Cfg.Metrics.AuthEnabled,
+		MetricsUser:       p.Cfg.Metrics.Username,
+		MetricsPass:       p.Cfg.Metrics.Password,
 		OTEL: struct {
 			Enabled     bool
 			ServiceName string
@@ -453,36 +472,38 @@ func provideHTTPServer(cfg *AppConfig, stdRouter http.Handler, logger *logrus.Lo
 type applicationParams struct {
 	fx.In
 
-	Server          *http.Server
-	DB              *sqlx.DB
-	Redis           *redis.Client
-	Log             *logrus.Logger
-	Enforcer        usecase.IEnforcer
-	TaskDistributor worker.TaskDistributor
-	TaskProcessor   worker.TaskProcessor
-	Scheduler       *worker.Scheduler
-	TracerShutdown  TracerShutdownFunc
-	StorageProvider storage.Provider
-	WSManager       *ws2.WebSocketManager
-	SSEManager      *sse.Manager
-	Broadcaster     *MetricsBroadcaster
+	Server            *http.Server
+	DB                *sqlx.DB
+	Redis             *redis.Client
+	Log               *logrus.Logger
+	Enforcer          usecase.IEnforcer
+	TaskDistributor   worker.TaskDistributor
+	TaskProcessor     worker.TaskProcessor
+	Scheduler         *worker.Scheduler
+	TracerShutdown    TracerShutdownFunc
+	StorageProvider   storage.Provider
+	WSManager         *ws2.WebSocketManager
+	SSEManager        *sse.Manager
+	Broadcaster       *MetricsBroadcaster
+	MemoryRateLimiter *middleware.IPRateLimiter
 }
 
 func provideApplication(p applicationParams) *Application {
 	return &Application{
-		Server:          p.Server,
-		DB:              p.DB,
-		Redis:           p.Redis,
-		Log:             p.Log,
-		Enforcer:        p.Enforcer,
-		TaskDistributor: p.TaskDistributor,
-		TaskProcessor:   p.TaskProcessor,
-		Scheduler:       p.Scheduler,
-		TracerShutdown:  p.TracerShutdown,
-		StorageProvider: p.StorageProvider,
-		wsManager:       p.WSManager,
-		sseManager:      p.SSEManager,
-		broadcaster:     p.Broadcaster,
+		Server:            p.Server,
+		DB:                p.DB,
+		Redis:             p.Redis,
+		Log:               p.Log,
+		Enforcer:          p.Enforcer,
+		TaskDistributor:   p.TaskDistributor,
+		TaskProcessor:     p.TaskProcessor,
+		Scheduler:         p.Scheduler,
+		TracerShutdown:    p.TracerShutdown,
+		StorageProvider:   p.StorageProvider,
+		wsManager:         p.WSManager,
+		sseManager:        p.SSEManager,
+		broadcaster:       p.Broadcaster,
+		memoryRateLimiter: p.MemoryRateLimiter,
 	}
 }
 
@@ -591,49 +612,55 @@ func NewApplication(cfg *AppConfig) (*Application, error) {
 	logger.Info("Middleware initialized.")
 
 	tusHandler := provideTusHandler(cfg, logger, userMod, redisClient)
+	memoryRateLimiter := provideMemoryRateLimiter(cfg)
 
 	stdRouter := provideStdRouter(routerParams{
-		Cfg:              cfg,
-		Auth:             authMod,
-		User:             userMod,
-		Permission:       permissionMod,
-		Access:           accessMod,
-		Role:             roleMod,
-		Organization:     orgMod,
-		Audit:            auditMod,
-		Stats:            statsMod,
-		Project:          projectMod,
-		APIKey:           apiKeyMod,
-		Webhook:          webhookMod,
-		AuthMiddleware:   authMiddleware,
-		APIKeyMiddleware: apiKeyMiddleware,
-		Enforcer:         enforcer,
-		TenantMiddleware: tenantMiddleware,
-		WSController:     wsController,
-		SSEManager:       sseManager,
-		DB:               sqlxDB,
-		Redis:            redisClient,
-		TusHandler:       tusHandler,
-		Logger:           logger,
+		Cfg:               cfg,
+		Auth:              authMod,
+		User:              userMod,
+		Permission:        permissionMod,
+		Access:            accessMod,
+		Role:              roleMod,
+		Organization:      orgMod,
+		Audit:             auditMod,
+		Stats:             statsMod,
+		Project:           projectMod,
+		APIKey:            apiKeyMod,
+		Webhook:           webhookMod,
+		AuthMiddleware:    authMiddleware,
+		APIKeyMiddleware:  apiKeyMiddleware,
+		Enforcer:          enforcer,
+		TenantMiddleware:  tenantMiddleware,
+		WSController:      wsController,
+		SSEManager:        sseManager,
+		DB:                sqlxDB,
+		Redis:             redisClient,
+		TusHandler:        tusHandler,
+		MemoryRateLimiter: memoryRateLimiter,
+		Logger:            logger,
 	})
 	httpServer := provideHTTPServer(cfg, stdRouter, logger)
 
 	app := provideApplication(applicationParams{
-		Server:          httpServer,
-		DB:              sqlxDB,
-		Redis:           redisClient,
-		Log:             logger,
-		Enforcer:        enforcer,
-		TaskDistributor: taskDistributor,
-		TaskProcessor:   taskProcessor,
-		Scheduler:       scheduler,
-		TracerShutdown:  tracerShutdown,
-		StorageProvider: storageProvider,
-		WSManager:       wsManager,
-		SSEManager:      sseManager,
-		Broadcaster:     broadcaster,
+		Server:            httpServer,
+		DB:                sqlxDB,
+		Redis:             redisClient,
+		Log:               logger,
+		Enforcer:          enforcer,
+		TaskDistributor:   taskDistributor,
+		TaskProcessor:     taskProcessor,
+		Scheduler:         scheduler,
+		TracerShutdown:    tracerShutdown,
+		StorageProvider:   storageProvider,
+		WSManager:         wsManager,
+		SSEManager:        sseManager,
+		Broadcaster:       broadcaster,
+		MemoryRateLimiter: memoryRateLimiter,
 	})
 
+	if memoryRateLimiter != nil {
+		memoryRateLimiter.StartCleanup(context.Background(), time.Minute, 3*time.Minute)
+	}
 	go wsManager.Run()
 	app.BroadcasterCancel = broadcaster.Start()
 	go func() {
@@ -689,8 +716,16 @@ func (app *Application) stopSSEManager() {
 	})
 }
 
+func (app *Application) stopMemoryRateLimiter() {
+	if app.memoryRateLimiter == nil {
+		return
+	}
+	app.logInfo("Stopping Memory Rate Limiter cleanup...")
+	app.memoryRateLimiter.Stop()
+}
+
 // Shutdown gracefully stops the application in strict shutdown order:
-// HTTP server -> scheduler/worker intake -> broadcaster/pruner & realtime managers -> Redis/SQL -> tracer.
+// HTTP server -> scheduler/worker intake -> rate limiter cleanup, broadcaster/pruner & realtime managers -> Redis/SQL -> tracer.
 func (app *Application) Shutdown(ctx context.Context) error {
 	var errs []error
 
@@ -712,7 +747,8 @@ func (app *Application) Shutdown(ctx context.Context) error {
 		app.TaskProcessor.Shutdown()
 	}
 
-	// 3. Stop broadcaster/pruner & close realtime managers
+	// 3. Stop rate limiter cleanup, broadcaster/pruner & close realtime managers
+	app.stopMemoryRateLimiter()
 	app.stopBroadcaster()
 	if app.wsManager != nil {
 		app.logInfo("Stopping WebSocket Manager...")

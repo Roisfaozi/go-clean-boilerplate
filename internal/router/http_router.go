@@ -31,17 +31,18 @@ import (
 )
 
 type StdRouterConfig struct {
-	AllowedOrigins   []string
-	TrustedProxies   []string
-	RateLimitEnabled bool
-	RateLimitRPS     float64
-	RateLimitBurst   int
-	RateLimitStore   string
-	MetricsEnabled   bool
-	MetricsAuth      bool
-	MetricsUser      string
-	MetricsPass      string
-	OTEL             struct {
+	AllowedOrigins    []string
+	TrustedProxies    []string
+	RateLimitEnabled  bool
+	RateLimitRPS      float64
+	RateLimitBurst    int
+	RateLimitStore    string
+	MemoryRateLimiter *middleware.IPRateLimiter
+	MetricsEnabled    bool
+	MetricsAuth       bool
+	MetricsUser       string
+	MetricsPass       string
+	OTEL              struct {
 		Enabled     bool
 		ServiceName string
 	}
@@ -100,31 +101,68 @@ func SetupStdRouter(
 	var publicLimiter, criticalLimiter, authLimiter, globalMemoryLimiter delivery.Middleware
 	if cfg.RateLimitEnabled {
 		if cfg.RateLimitStore == "redis" {
-			// Tier 1: Public API - 10 RPS (600 RPM)
-			publicLimiter = middleware.HTTPRateLimitMiddlewareRedis(redisClient, logger, middleware.LimiterTypeIP, 10*60, 60)
-			// Tier 3: Critical Endpoints (Login) - 5 RPM
-			criticalLimiter = middleware.HTTPRateLimitMiddlewareRedis(redisClient, logger, middleware.LimiterTypeIP, 5, 60)
-			// Tier 2: Authenticated User - 100 RPS (6000 RPM)
-			authLimiter = middleware.HTTPRateLimitMiddlewareRedis(redisClient, logger, middleware.LimiterTypeUser, 100*60, 60)
+			// Tier 1: Public API - 10 RPS (600 RPM), fail-open on Redis outage
+			publicLimiter = middleware.HTTPRateLimitMiddlewareRedisWithOptions(
+				redisClient,
+				logger,
+				middleware.LimiterTypeIP,
+				10*60,
+				60,
+				middleware.RedisRateLimitOptions{
+					Bucket:        middleware.RateLimitBucketPublic,
+					FailurePolicy: middleware.RateLimitFailOpen,
+				},
+			)
+			// Tier 3: Critical Endpoints (Login) - 5 RPM, isolated bucket and fail-closed on Redis outage
+			criticalLimiter = middleware.HTTPRateLimitMiddlewareRedisWithOptions(
+				redisClient,
+				logger,
+				middleware.LimiterTypeIP,
+				5,
+				60,
+				middleware.RedisRateLimitOptions{
+					Bucket:        middleware.RateLimitBucketLogin,
+					FailurePolicy: middleware.RateLimitFailClosed,
+				},
+			)
+			// Tier 2: Authenticated User - 100 RPS (6000 RPM), fail-open on Redis outage
+			authLimiter = middleware.HTTPRateLimitMiddlewareRedisWithOptions(
+				redisClient,
+				logger,
+				middleware.LimiterTypeUser,
+				100*60,
+				60,
+				middleware.RedisRateLimitOptions{
+					Bucket:        middleware.RateLimitBucketAuth,
+					FailurePolicy: middleware.RateLimitFailOpen,
+				},
+			)
 			if logger != nil {
 				logger.Info("Advanced Rate Limiter enabled: Redis store")
 			}
 		} else {
-			rps := cfg.RateLimitRPS
-			if rps <= 0 {
-				rps = 10.0
+			if cfg.MemoryRateLimiter != nil {
+				globalMemoryLimiter = middleware.HTTPRateLimitMiddlewareMemoryWithLimiter(cfg.MemoryRateLimiter)
+			} else {
+				rps := cfg.RateLimitRPS
+				if rps <= 0 {
+					rps = 10.0
+				}
+				burst := cfg.RateLimitBurst
+				if burst <= 0 {
+					burst = 20
+				}
+				globalMemoryLimiter = middleware.HTTPRateLimitMiddlewareMemory(rps, burst)
 			}
-			burst := cfg.RateLimitBurst
-			if burst <= 0 {
-				burst = 20
-			}
-			globalMemoryLimiter = middleware.HTTPRateLimitMiddlewareMemory(rps, burst)
 			if logger != nil {
 				logger.Info("Rate Limiter enabled: Memory store")
 			}
 		}
 	}
 
+	jsonBodyLimit := middleware.HTTPBodyLimitMiddleware(middleware.DefaultMaxJSONBodyBytes)
+	webhookBodyLimit := middleware.HTTPBodyLimitMiddleware(middleware.DefaultMaxWebhookBodyBytes)
+	avatarBodyLimit := middleware.HTTPBodyLimitMiddleware(middleware.DefaultMaxAvatarBodyBytes)
 	idempotencyMw := middleware.HTTPIdempotencyMiddleware(redisClient, logger, 24*time.Hour)
 
 	authMw := authMiddleware.HTTPValidateToken()
@@ -147,43 +185,57 @@ func SetupStdRouter(
 	}
 
 	publicChain := func(h http.HandlerFunc, extra ...delivery.Middleware) http.Handler {
-		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, publicLimiter}
+		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, jsonBodyLimit, publicLimiter}
+		mws = append(mws, extra...)
+		return chainNonNil(h, mws...)
+	}
+
+	loginChain := func(h http.HandlerFunc, extra ...delivery.Middleware) http.Handler {
+		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, jsonBodyLimit, criticalLimiter}
+		mws = append(mws, extra...)
+		return chainNonNil(h, mws...)
+	}
+
+	authChainWithLimit := func(h http.HandlerFunc, bodyLimit delivery.Middleware, extra ...delivery.Middleware) http.Handler {
+		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, bodyLimit, apiKeyAuth, authMw, csrf, apiKeyAutoScope, requireUserSession, userStatus, authLimiter}
 		mws = append(mws, extra...)
 		return chainNonNil(h, mws...)
 	}
 
 	authChain := func(h http.HandlerFunc, extra ...delivery.Middleware) http.Handler {
-		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, apiKeyAuth, authMw, csrf, apiKeyAutoScope, requireUserSession, userStatus, authLimiter}
+		return authChainWithLimit(h, jsonBodyLimit, extra...)
+	}
+
+	tenantChain := func(h http.HandlerFunc, extra ...delivery.Middleware) http.Handler {
+		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, jsonBodyLimit, apiKeyAuth, authMw, csrf, apiKeyAutoScope, userStatus, requireOrg, casbinMw, authLimiter}
 		mws = append(mws, extra...)
 		return chainNonNil(h, mws...)
 	}
 
-	tenantChain := func(h http.HandlerFunc, extra ...delivery.Middleware) http.Handler {
-		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, apiKeyAuth, authMw, csrf, apiKeyAutoScope, userStatus, requireOrg, casbinMw, authLimiter}
+	tenantScopedChainWithLimit := func(h http.HandlerFunc, bodyLimit delivery.Middleware, scopeMw delivery.Middleware, extra ...delivery.Middleware) http.Handler {
+		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, bodyLimit, apiKeyAuth, authMw, csrf, scopeMw, userStatus, requireOrg, casbinMw, authLimiter}
 		mws = append(mws, extra...)
 		return chainNonNil(h, mws...)
 	}
 
 	tenantScopedChain := func(h http.HandlerFunc, scopeMw delivery.Middleware, extra ...delivery.Middleware) http.Handler {
-		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, apiKeyAuth, authMw, csrf, scopeMw, userStatus, requireOrg, casbinMw, authLimiter}
-		mws = append(mws, extra...)
-		return chainNonNil(h, mws...)
+		return tenantScopedChainWithLimit(h, jsonBodyLimit, scopeMw, extra...)
 	}
 
 	adminChain := func(h http.HandlerFunc, extra ...delivery.Middleware) http.Handler {
-		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, apiKeyAuth, authMw, csrf, adminScope, userStatus, optOrg, casbinMw, authLimiter}
+		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, jsonBodyLimit, apiKeyAuth, authMw, csrf, adminScope, userStatus, optOrg, casbinMw, authLimiter}
 		mws = append(mws, extra...)
 		return chainNonNil(h, mws...)
 	}
 
 	adminSessionChain := func(h http.HandlerFunc, extra ...delivery.Middleware) http.Handler {
-		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, apiKeyAuth, authMw, csrf, requireUserSession, userStatus, optOrg, casbinMw, authLimiter}
+		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, jsonBodyLimit, apiKeyAuth, authMw, csrf, requireUserSession, userStatus, optOrg, casbinMw, authLimiter}
 		mws = append(mws, extra...)
 		return chainNonNil(h, mws...)
 	}
 
 	apiKeyChain := func(h http.HandlerFunc, extra ...delivery.Middleware) http.Handler {
-		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, apiKeyAuth, authMw, csrf, apiKeyAutoScope, requireUserSession, userStatus, requireOrg, authLimiter}
+		mws := []delivery.Middleware{reqID, promMw, reqLog, rec, sec, jsonBodyLimit, apiKeyAuth, authMw, csrf, apiKeyAutoScope, requireUserSession, userStatus, requireOrg, authLimiter}
 		mws = append(mws, extra...)
 		return chainNonNil(h, mws...)
 	}
@@ -217,9 +269,10 @@ func SetupStdRouter(
 	}
 
 	// 3. Auth Routes
-	mux.Handle("POST /api/v1/auth/register", publicChain(authModule.AuthController.HTTPRegister, idempotencyMw))
-	mux.Handle("POST /api/v1/auth/login", publicChain(authModule.AuthController.HTTPLogin, criticalLimiter))
-	mux.Handle("POST /api/v1/auth/refresh", publicChain(authModule.AuthController.HTTPRefreshToken, csrf, idempotencyMw))
+	// Credential, session, and one-time secret endpoints must never use idempotency response caching.
+	mux.Handle("POST /api/v1/auth/register", publicChain(authModule.AuthController.HTTPRegister))
+	mux.Handle("POST /api/v1/auth/login", loginChain(authModule.AuthController.HTTPLogin))
+	mux.Handle("POST /api/v1/auth/refresh", publicChain(authModule.AuthController.HTTPRefreshToken, csrf))
 	mux.Handle("POST /api/v1/auth/forgot-password", publicChain(authModule.AuthController.HTTPForgotPassword, idempotencyMw))
 	mux.Handle("POST /api/v1/auth/reset-password", publicChain(authModule.AuthController.HTTPResetPassword, idempotencyMw))
 	mux.Handle("POST /api/v1/auth/verify-email", publicChain(authModule.AuthController.HTTPVerifyEmail, idempotencyMw))
@@ -227,7 +280,7 @@ func SetupStdRouter(
 	mux.Handle("GET /api/v1/auth/sso/{provider}/callback", publicChain(authModule.AuthController.HTTPSSOCallback))
 
 	mux.Handle("POST /api/v1/auth/logout", authChain(authModule.AuthController.HTTPLogout))
-	mux.Handle("POST /api/v1/auth/ticket", authChain(authModule.AuthController.HTTPGetTicket, idempotencyMw))
+	mux.Handle("POST /api/v1/auth/ticket", authChain(authModule.AuthController.HTTPGetTicket))
 	mux.Handle("POST /api/v1/auth/resend-verification", authChain(authModule.AuthController.HTTPResendVerification, idempotencyMw))
 	mux.Handle("GET /api/v1/auth/me", authChain(authModule.AuthController.HTTPMe))
 
@@ -235,7 +288,7 @@ func SetupStdRouter(
 	mux.Handle("POST /api/v1/users/register", publicChain(userModule.UserController.HTTPRegisterUser))
 	mux.Handle("GET /api/v1/users/me", authChain(userModule.UserController.HTTPGetCurrentUser))
 	mux.Handle("PUT /api/v1/users/me", authChain(userModule.UserController.HTTPUpdateUser))
-	mux.Handle("PATCH /api/v1/users/me/avatar", authChain(userModule.UserController.HTTPUpdateAvatar))
+	mux.Handle("PATCH /api/v1/users/me/avatar", authChainWithLimit(userModule.UserController.HTTPUpdateAvatar, avatarBodyLimit))
 
 	mux.Handle("GET /api/v1/users", adminChain(userModule.UserController.HTTPGetAllUsers))
 	mux.Handle("POST /api/v1/users/search", adminChain(userModule.UserController.HTTPGetUsersDynamic))
@@ -349,15 +402,16 @@ func SetupStdRouter(
 	mux.Handle("DELETE /api/v1/endpoints/{id}", adminChain(accessModule.AccessController.HTTPDeleteEndpoint))
 
 	// 10. API Keys Routes
-	mux.Handle("POST /api/v1/api-keys", apiKeyChain(apiKeyModule.Controller.HTTPCreate, idempotencyMw))
+	mux.Handle("POST /api/v1/api-keys", apiKeyChain(apiKeyModule.Controller.HTTPCreate))
 	mux.Handle("GET /api/v1/api-keys", tenantChain(apiKeyModule.Controller.HTTPList))
 	mux.Handle("DELETE /api/v1/api-keys/{id}", tenantChain(apiKeyModule.Controller.HTTPRevoke))
 
 	// 11. Webhooks Routes
-	mux.Handle("POST /api/v1/webhooks", tenantScopedChain(webhookModule.Controller.HTTPCreate, apiKeyMiddleware.HTTPRequireScopes("webhook:manage"), idempotencyMw))
+	webhookIdempotencyMw := middleware.HTTPIdempotencyMiddlewareWithMaxBytes(redisClient, logger, 24*time.Hour, middleware.DefaultMaxWebhookBodyBytes)
+	mux.Handle("POST /api/v1/webhooks", tenantScopedChainWithLimit(webhookModule.Controller.HTTPCreate, webhookBodyLimit, apiKeyMiddleware.HTTPRequireScopes("webhook:manage"), webhookIdempotencyMw))
 	mux.Handle("GET /api/v1/webhooks", tenantScopedChain(webhookModule.Controller.HTTPFindByOrganization, apiKeyMiddleware.HTTPRequireScopes("webhook:manage")))
 	mux.Handle("GET /api/v1/webhooks/{id}", tenantScopedChain(webhookModule.Controller.HTTPFindByID, apiKeyMiddleware.HTTPRequireScopes("webhook:manage")))
-	mux.Handle("PUT /api/v1/webhooks/{id}", tenantScopedChain(webhookModule.Controller.HTTPUpdate, apiKeyMiddleware.HTTPRequireScopes("webhook:manage"), idempotencyMw))
+	mux.Handle("PUT /api/v1/webhooks/{id}", tenantScopedChainWithLimit(webhookModule.Controller.HTTPUpdate, webhookBodyLimit, apiKeyMiddleware.HTTPRequireScopes("webhook:manage"), webhookIdempotencyMw))
 	mux.Handle("DELETE /api/v1/webhooks/{id}", tenantScopedChain(webhookModule.Controller.HTTPDelete, apiKeyMiddleware.HTTPRequireScopes("webhook:manage")))
 	mux.Handle("GET /api/v1/webhooks/{id}/logs", tenantScopedChain(webhookModule.Controller.HTTPGetLogs, apiKeyMiddleware.HTTPRequireScopes("webhook:manage")))
 

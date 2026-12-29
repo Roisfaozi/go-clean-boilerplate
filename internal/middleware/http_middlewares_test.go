@@ -29,12 +29,15 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/jwt"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/telemetry"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/ws"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/go-redis/redismock/v9"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 )
 
 type httpMockCasbinEnforcer struct {
@@ -430,7 +433,7 @@ func TestHTTPRateLimitMiddlewareRedis(t *testing.T) {
 
 	t.Run("allows within limit and sets headers", func(t *testing.T) {
 		rdb, redMock := redismock.NewClientMock()
-		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:ip:203.0.113.10"}, 60).SetVal(int64(2))
+		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:public:ip:203.0.113.10"}, 60).SetVal(int64(2))
 
 		h := HTTPRateLimitMiddlewareRedis(rdb, log, LimiterTypeIP, 10, 60)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
@@ -450,7 +453,7 @@ func TestHTTPRateLimitMiddlewareRedis(t *testing.T) {
 	t.Run("blocks over limit with 429 and Retry-After", func(t *testing.T) {
 		beforeIPRejections := testutil.ToFloat64(telemetry.RateLimitRejectionsTotal.WithLabelValues("ip"))
 		rdb, redMock := redismock.NewClientMock()
-		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:ip:203.0.113.11"}, 60).SetVal(int64(6))
+		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:public:ip:203.0.113.11"}, 60).SetVal(int64(6))
 
 		h := HTTPRateLimitMiddlewareRedis(rdb, log, LimiterTypeIP, 5, 60)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
@@ -472,7 +475,7 @@ func TestHTTPRateLimitMiddlewareRedis(t *testing.T) {
 	t.Run("blocks LimiterTypeUser over limit and records user rejection metric", func(t *testing.T) {
 		beforeUserRejections := testutil.ToFloat64(telemetry.RateLimitRejectionsTotal.WithLabelValues("user"))
 		rdb, redMock := redismock.NewClientMock()
-		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:user:user-99"}, 60).SetVal(int64(11))
+		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:auth:user:user-99"}, 60).SetVal(int64(11))
 
 		h := HTTPRateLimitMiddlewareRedis(rdb, log, LimiterTypeUser, 10, 60)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
@@ -491,8 +494,8 @@ func TestHTTPRateLimitMiddlewareRedis(t *testing.T) {
 
 	t.Run("LimiterTypeUser uses user_id from context and falls back to IP", func(t *testing.T) {
 		rdb, redMock := redismock.NewClientMock()
-		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:user:user-42"}, 60).SetVal(int64(1))
-		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:ip_fallback:203.0.113.12"}, 60).SetVal(int64(1))
+		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:auth:user:user-42"}, 60).SetVal(int64(1))
+		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:auth:ip_fallback:203.0.113.12"}, 60).SetVal(int64(1))
 
 		h := HTTPRateLimitMiddlewareRedis(rdb, log, LimiterTypeUser, 100, 60)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
@@ -514,11 +517,14 @@ func TestHTTPRateLimitMiddlewareRedis(t *testing.T) {
 		require.NoError(t, redMock.ExpectationsWereMet())
 	})
 
-	t.Run("fails open on redis error", func(t *testing.T) {
+	t.Run("fails open on redis error for public bucket", func(t *testing.T) {
 		rdb, redMock := redismock.NewClientMock()
-		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:ip:203.0.113.13"}, 60).SetErr(errors.New("redis down"))
+		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:public:ip:203.0.113.13"}, 60).SetErr(errors.New("redis down"))
 
-		h := HTTPRateLimitMiddlewareRedis(rdb, log, LimiterTypeIP, 5, 60)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := HTTPRateLimitMiddlewareRedisWithOptions(rdb, log, LimiterTypeIP, 5, 60, RedisRateLimitOptions{
+			Bucket:        RateLimitBucketPublic,
+			FailurePolicy: RateLimitFailOpen,
+		})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
 
@@ -530,10 +536,91 @@ func TestHTTPRateLimitMiddlewareRedis(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code)
 		require.NoError(t, redMock.ExpectationsWereMet())
 	})
+
+	t.Run("fails closed with 503 on redis error for login bucket without leaking error", func(t *testing.T) {
+		rdb, redMock := redismock.NewClientMock()
+		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:login:ip:203.0.113.15"}, 60).SetErr(errors.New("dial tcp 10.0.0.9:6379: connection refused"))
+
+		h := HTTPRateLimitMiddlewareRedisWithOptions(rdb, log, LimiterTypeIP, 5, 60, RedisRateLimitOptions{
+			Bucket:        RateLimitBucketLogin,
+			FailurePolicy: RateLimitFailClosed,
+		})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Fatal("handler must not run when fail-closed limiter errors")
+		}))
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+		req.RemoteAddr = "203.0.113.15:1234"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+		assert.NotContains(t, w.Body.String(), "10.0.0.9")
+		assert.Contains(t, w.Body.String(), `"code":"SERVICE_UNAVAILABLE"`)
+		require.NoError(t, redMock.ExpectationsWereMet())
+	})
+
+	t.Run("fails closed with 503 when redis client is nil for login bucket", func(t *testing.T) {
+		h := HTTPRateLimitMiddlewareRedisWithOptions(nil, log, LimiterTypeIP, 5, 60, RedisRateLimitOptions{
+			Bucket:        RateLimitBucketLogin,
+			FailurePolicy: RateLimitFailClosed,
+		})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Fatal("handler must not run when fail-closed redis client is nil")
+		}))
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+		req.RemoteAddr = "203.0.113.16:1234"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	})
+
+	t.Run("public and login buckets are isolated", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer func() { _ = rdb.Close() }()
+
+		okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		publicMw := HTTPRateLimitMiddlewareRedisWithOptions(rdb, log, LimiterTypeIP, 2, 60, RedisRateLimitOptions{
+			Bucket:        RateLimitBucketPublic,
+			FailurePolicy: RateLimitFailOpen,
+		})(okHandler)
+		loginMw := HTTPRateLimitMiddlewareRedisWithOptions(rdb, log, LimiterTypeIP, 2, 60, RedisRateLimitOptions{
+			Bucket:        RateLimitBucketLogin,
+			FailurePolicy: RateLimitFailClosed,
+		})(okHandler)
+
+		for i := 0; i < 2; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+			req.RemoteAddr = "198.51.100.77:1000"
+			w := httptest.NewRecorder()
+			publicMw.ServeHTTP(w, req)
+			assert.Equal(t, http.StatusOK, w.Code)
+		}
+		// Public quota exhausted
+		reqPubBlocked := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+		reqPubBlocked.RemoteAddr = "198.51.100.77:1000"
+		wPubBlocked := httptest.NewRecorder()
+		publicMw.ServeHTTP(wPubBlocked, reqPubBlocked)
+		assert.Equal(t, http.StatusTooManyRequests, wPubBlocked.Code)
+
+		// Login quota is untouched
+		reqLogin := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+		reqLogin.RemoteAddr = "198.51.100.77:1000"
+		wLogin := httptest.NewRecorder()
+		loginMw.ServeHTTP(wLogin, reqLogin)
+		assert.Equal(t, http.StatusOK, wLogin.Code)
+		assert.True(t, mr.Exists("rate_limit:public:ip:198.51.100.77"))
+		assert.True(t, mr.Exists("rate_limit:login:ip:198.51.100.77"))
+	})
 }
 
 func TestHTTPRateLimitMiddlewareMemory(t *testing.T) {
-	h := HTTPRateLimitMiddlewareMemory(1, 2)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mw, stop := HTTPRateLimitMiddlewareMemoryWithStop(1, 2)
+	defer stop()
+	h := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -571,6 +658,27 @@ func TestHTTPRateLimitMiddlewareMemory(t *testing.T) {
 	wLocal := httptest.NewRecorder()
 	h.ServeHTTP(wLocal, reqLocal)
 	assert.Equal(t, http.StatusOK, wLocal.Code)
+}
+
+func TestIPRateLimiter_CleanupLifecycle(t *testing.T) {
+	limiter := NewIPRateLimiter(rate.Limit(5), 10)
+	limiter.GetLimiter("198.51.100.50")
+
+	limiter.mu.Lock()
+	limiter.ips["198.51.100.50"].lastSeen = time.Now().Add(-5 * time.Minute)
+	limiter.mu.Unlock()
+
+	limiter.StartCleanup(context.Background(), 10*time.Millisecond, 1*time.Minute)
+	assert.Eventually(t, func() bool {
+		limiter.mu.RLock()
+		defer limiter.mu.RUnlock()
+		_, exists := limiter.ips["198.51.100.50"]
+		return !exists
+	}, 500*time.Millisecond, 10*time.Millisecond)
+
+	// Stop must be safe to call multiple times.
+	limiter.Stop()
+	limiter.Stop()
 }
 
 func TestHTTPTrustedProxyMiddleware(t *testing.T) {
@@ -631,24 +739,15 @@ func TestHTTPIdempotencyMiddleware(t *testing.T) {
 		require.NoError(t, redMock.ExpectationsWereMet())
 	})
 
-	t.Run("first POST caches 2xx response and restores body for handler", func(t *testing.T) {
-		rdb, redMock := redismock.NewClientMock()
+	t.Run("first POST caches 2xx response with payload_hash and restores body for handler", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer func() { _ = rdb.Close() }()
+
 		bodyStr := `{"name":"project-a"}`
 		sum := sha256.Sum256([]byte(bodyStr))
 		payloadHash := hex.EncodeToString(sum[:])
-
 		respBody := `{"id":"p1"}`
-		cached := IdempotencyResponse{
-			Status:  http.StatusCreated,
-			Headers: map[string]string{"Content-Type": "application/json"},
-			Body:    []byte(respBody),
-		}
-		cachedBytes, _ := json.Marshal(cached)
-
-		redMock.ExpectSetNX("idempotency_lock:idem-1", payloadHash, 10*time.Second).SetVal(true)
-		redMock.ExpectGet("idempotency:idem-1").RedisNil()
-		redMock.ExpectSet("idempotency:idem-1", cachedBytes, time.Minute).SetVal("OK")
-		redMock.ExpectDel("idempotency_lock:idem-1").SetVal(1)
 
 		var handlerBody string
 		h := HTTPIdempotencyMiddleware(rdb, log, time.Minute)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -661,69 +760,220 @@ func TestHTTPIdempotencyMiddleware(t *testing.T) {
 
 		req := httptest.NewRequest(http.MethodPost, "/projects", bytes.NewBufferString(bodyStr))
 		req.Header.Set("Idempotency-Key", "idem-1")
+		ctx := database.SetOrganizationContext(req.Context(), "org-1")
+		ctx = delivery.SetContextValue(ctx, delivery.UserIDKey, "user-1")
+		req = req.WithContext(ctx)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 
 		assert.Equal(t, http.StatusCreated, w.Code)
 		assert.Equal(t, bodyStr, handlerBody)
 		assert.Equal(t, respBody, w.Body.String())
-		require.NoError(t, redMock.ExpectationsWereMet())
+
+		expectedCacheKey := "idempotency:org-1:user-1:POST:/projects:idem-1"
+		expectedLockKey := "idempotency_lock:org-1:user-1:POST:/projects:idem-1"
+		assert.True(t, mr.Exists(expectedCacheKey))
+		assert.False(t, mr.Exists(expectedLockKey), "lock must be released via Lua after handler completes")
+
+		rawCached, err := mr.Get(expectedCacheKey)
+		require.NoError(t, err)
+		var stored IdempotencyResponse
+		require.NoError(t, json.Unmarshal([]byte(rawCached), &stored))
+		assert.Equal(t, payloadHash, stored.PayloadHash)
+		assert.Equal(t, http.StatusCreated, stored.Status)
+		assert.Equal(t, respBody, string(stored.Body))
 	})
 
-	t.Run("replays cached response with X-Cache-Lookup header", func(t *testing.T) {
-		rdb, redMock := redismock.NewClientMock()
+	t.Run("identical retry runs handler once and replays cached response", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer func() { _ = rdb.Close() }()
+
 		bodyStr := `{"name":"project-a"}`
-		sum := sha256.Sum256([]byte(bodyStr))
-		payloadHash := hex.EncodeToString(sum[:])
-
-		cached := IdempotencyResponse{
-			Status:  http.StatusCreated,
-			Headers: map[string]string{"Content-Type": "application/json"},
-			Body:    []byte(`{"id":"p1"}`),
-		}
-		cachedBytes, _ := json.Marshal(cached)
-
-		redMock.ExpectSetNX("idempotency_lock:idem-2", payloadHash, 10*time.Second).SetVal(true)
-		redMock.ExpectGet("idempotency:idem-2").SetVal(string(cachedBytes))
-		redMock.ExpectDel("idempotency_lock:idem-2").SetVal(1)
-
-		called := false
+		calls := 0
 		h := HTTPIdempotencyMiddleware(rdb, log, time.Minute)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			called = true
+			calls++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"p1"}`))
 		}))
 
-		req := httptest.NewRequest(http.MethodPost, "/projects", bytes.NewBufferString(bodyStr))
-		req.Header.Set("Idempotency-Key", "idem-2")
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, req)
+		for i := 0; i < 2; i++ {
+			req := httptest.NewRequest(http.MethodPost, "/projects", bytes.NewBufferString(bodyStr))
+			req.Header.Set("Idempotency-Key", "idem-2")
+			ctx := database.SetOrganizationContext(req.Context(), "org-1")
+			ctx = delivery.SetContextValue(ctx, delivery.UserIDKey, "user-1")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req.WithContext(ctx))
 
-		assert.False(t, called)
-		assert.Equal(t, http.StatusCreated, w.Code)
-		assert.Equal(t, "HIT - Idempotency Replay", w.Header().Get("X-Cache-Lookup"))
-		assert.Equal(t, `{"id":"p1"}`, w.Body.String())
-		require.NoError(t, redMock.ExpectationsWereMet())
+			assert.Equal(t, http.StatusCreated, w.Code)
+			assert.Equal(t, `{"id":"p1"}`, w.Body.String())
+			if i == 1 {
+				assert.Equal(t, "HIT - Idempotency Replay", w.Header().Get("X-Cache-Lookup"))
+			}
+		}
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("returns 409 Conflict on payload mismatch for cached replay", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer func() { _ = rdb.Close() }()
+
+		calls := 0
+		h := HTTPIdempotencyMiddleware(rdb, log, time.Minute)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"p1"}`))
+		}))
+
+		req1 := httptest.NewRequest(http.MethodPost, "/projects", bytes.NewBufferString(`{"name":"first"}`))
+		req1.Header.Set("Idempotency-Key", "idem-cached-mismatch")
+		w1 := httptest.NewRecorder()
+		h.ServeHTTP(w1, req1)
+		require.Equal(t, http.StatusCreated, w1.Code)
+
+		req2 := httptest.NewRequest(http.MethodPost, "/projects", bytes.NewBufferString(`{"name":"second"}`))
+		req2.Header.Set("Idempotency-Key", "idem-cached-mismatch")
+		w2 := httptest.NewRecorder()
+		h.ServeHTTP(w2, req2)
+		assert.Equal(t, http.StatusConflict, w2.Code)
+		assert.Equal(t, 1, calls)
 	})
 
 	t.Run("returns 409 Conflict on payload mismatch while locked", func(t *testing.T) {
-		rdb, redMock := redismock.NewClientMock()
-		bodyStr := `{"name":"different-payload"}`
-		sum := sha256.Sum256([]byte(bodyStr))
-		payloadHash := hex.EncodeToString(sum[:])
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer func() { _ = rdb.Close() }()
 
-		redMock.ExpectSetNX("idempotency_lock:idem-3", payloadHash, 10*time.Second).SetVal(false)
-		redMock.ExpectGet("idempotency_lock:idem-3").SetVal("other-hash")
+		lockKey := "idempotency_lock:anon:anon:POST:/projects:idem-3"
+		require.NoError(t, mr.Set(lockKey, "owner-token-1:different-hash"))
 
 		h := HTTPIdempotencyMiddleware(rdb, log, time.Minute)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			t.Fatal("handler should not be called")
 		}))
 
-		req := httptest.NewRequest(http.MethodPost, "/projects", bytes.NewBufferString(bodyStr))
+		req := httptest.NewRequest(http.MethodPost, "/projects", bytes.NewBufferString(`{"name":"different-payload"}`))
 		req.Header.Set("Idempotency-Key", "idem-3")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 
 		assert.Equal(t, http.StatusConflict, w.Code)
-		require.NoError(t, redMock.ExpectationsWereMet())
+	})
+
+	t.Run("isolates keys across tenants, actors, methods, and routes", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer func() { _ = rdb.Close() }()
+
+		calls := 0
+		h := HTTPIdempotencyMiddleware(rdb, log, time.Minute)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+
+		cases := []struct {
+			tenant string
+			actor  string
+			method string
+			path   string
+		}{
+			{"org-1", "user-1", http.MethodPost, "/projects"},
+			{"org-2", "user-1", http.MethodPost, "/projects"},
+			{"org-1", "user-2", http.MethodPost, "/projects"},
+			{"org-1", "user-1", http.MethodPut, "/projects"},
+			{"org-1", "user-1", http.MethodPost, "/webhooks"},
+		}
+		for _, tc := range cases {
+			req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(`{"name":"same"}`))
+			req.Header.Set("Idempotency-Key", "shared-key")
+			ctx := database.SetOrganizationContext(req.Context(), tc.tenant)
+			ctx = delivery.SetContextValue(ctx, delivery.UserIDKey, tc.actor)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req.WithContext(ctx))
+			assert.Equal(t, http.StatusCreated, w.Code)
+		}
+		assert.Equal(t, len(cases), calls)
+	})
+
+	t.Run("lua lock release does not delete another owner lock", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer func() { _ = rdb.Close() }()
+
+		lockKey := "idempotency_lock:org-1:user-1:POST:/projects:idem-lua"
+		require.NoError(t, mr.Set(lockKey, "owner-B:hash"))
+
+		deleted, err := releaseIdempotencyLockScript.Run(context.Background(), rdb, []string{lockKey}, "owner-A:hash").Int64()
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), deleted)
+		val, err := mr.Get(lockKey)
+		require.NoError(t, err)
+		assert.Equal(t, "owner-B:hash", val)
+
+		deleted, err = releaseIdempotencyLockScript.Run(context.Background(), rdb, []string{lockKey}, "owner-B:hash").Int64()
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), deleted)
+		assert.False(t, mr.Exists(lockKey))
+	})
+
+	t.Run("returns 413 before reading body exceeding limit including chunked requests", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer func() { _ = rdb.Close() }()
+
+		h := HTTPIdempotencyMiddlewareWithMaxBytes(rdb, log, time.Minute, 16)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Fatal("handler must not be called on oversized body")
+		}))
+
+		// With explicit Content-Length
+		reqLen := httptest.NewRequest(http.MethodPost, "/projects", bytes.NewBufferString(`{"name":"way-too-long-payload"}`))
+		reqLen.Header.Set("Idempotency-Key", "idem-big-1")
+		wLen := httptest.NewRecorder()
+		h.ServeHTTP(wLen, reqLen)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, wLen.Code)
+		assert.Contains(t, wLen.Body.String(), `"code":"PAYLOAD_TOO_LARGE"`)
+
+		// Chunked without Content-Length (-1)
+		reqChunked := httptest.NewRequest(http.MethodPost, "/projects", io.NopCloser(bytes.NewBufferString(`{"name":"way-too-long-chunked"}`)))
+		reqChunked.ContentLength = -1
+		reqChunked.Header.Set("Idempotency-Key", "idem-big-2")
+		wChunked := httptest.NewRecorder()
+		h.ServeHTTP(wChunked, reqChunked)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, wChunked.Code)
+	})
+}
+
+func TestHTTPBodyLimitMiddleware(t *testing.T) {
+	h := HTTPBodyLimitMiddleware(16)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(b)
+	}))
+
+	t.Run("allows body within limit and restores body", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/x", bytes.NewBufferString(`{"a":1}`))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, `{"a":1}`, w.Body.String())
+	})
+
+	t.Run("returns 413 for oversized Content-Length", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/x", bytes.NewBufferString(`{"a":"0123456789abcdef"}`))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+	})
+
+	t.Run("returns 413 for oversized chunked request without Content-Length", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/x", io.NopCloser(bytes.NewBufferString(`{"a":"0123456789abcdef"}`)))
+		req.ContentLength = -1
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
 	})
 }
 
@@ -1466,7 +1716,7 @@ func TestHTTPMiddlewareEdgeCases(t *testing.T) {
 
 	t.Run("HTTPRateLimitMiddlewareRedis exact limit boundary passes", func(t *testing.T) {
 		rdb, redMock := redismock.NewClientMock()
-		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:ip:203.0.113.99"}, 60).SetVal(int64(10))
+		redMock.ExpectEvalSha(rateLimitScript.Hash(), []string{"rate_limit:public:ip:203.0.113.99"}, 60).SetVal(int64(10))
 
 		h := HTTPRateLimitMiddlewareRedis(rdb, log, LimiterTypeIP, 10, 60)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)

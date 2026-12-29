@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/exception"
 )
@@ -31,21 +32,74 @@ func WriteSuccessWithPaging(w http.ResponseWriter, data any, paging *PageMetadat
 	})
 }
 
-// WriteError writes a standard error response.
+func publicErrorCode(statusCode int) string {
+	switch statusCode {
+	case http.StatusBadRequest:
+		return "BAD_REQUEST"
+	case http.StatusUnauthorized:
+		return "UNAUTHORIZED"
+	case http.StatusForbidden:
+		return "FORBIDDEN"
+	case http.StatusNotFound:
+		return "NOT_FOUND"
+	case http.StatusConflict:
+		return "CONFLICT"
+	case http.StatusRequestTimeout:
+		return "REQUEST_TIMEOUT"
+	case http.StatusRequestEntityTooLarge:
+		return "PAYLOAD_TOO_LARGE"
+	case http.StatusUnprocessableEntity:
+		return "VALIDATION_ERROR"
+	case http.StatusTooManyRequests:
+		return "TOO_MANY_REQUESTS"
+	case http.StatusServiceUnavailable:
+		return "SERVICE_UNAVAILABLE"
+	case http.StatusInternalServerError:
+		return "INTERNAL_SERVER_ERROR"
+	default:
+		if statusCode >= http.StatusInternalServerError {
+			return "INTERNAL_SERVER_ERROR"
+		}
+		return "CLIENT_ERROR"
+	}
+}
+
+// WriteError writes a standard error response, sanitizing 5xx errors so raw internal details are never exposed.
 func WriteError(w http.ResponseWriter, statusCode int, err error, msg string) {
+	requestID := ""
+	if w != nil {
+		requestID = w.Header().Get("X-Request-ID")
+	}
+
 	errorMsg := ""
-	if err != nil {
+	safeMsg := msg
+	if statusCode >= http.StatusInternalServerError {
+		statusText := strings.ToLower(http.StatusText(statusCode))
+		if statusText == "" {
+			statusText = "internal server error"
+		}
+		errorMsg = statusText
+		if safeMsg == "" || (err != nil && safeMsg == err.Error()) {
+			safeMsg = "An internal error occurred"
+		}
+	} else if err != nil {
 		errorMsg = err.Error()
 	}
+
 	WriteJSON(w, statusCode, WebResponseError[any]{
-		Error:   errorMsg,
-		Message: msg,
+		Error:     errorMsg,
+		Message:   safeMsg,
+		Code:      publicErrorCode(statusCode),
+		RequestID: requestID,
 	})
 }
 
 // WriteHTTPError maps domain exception sentinel errors to HTTP status codes.
 func WriteHTTPError(w http.ResponseWriter, err error, message string) {
+	var maxBytesErr *http.MaxBytesError
 	switch {
+	case errors.As(err, &maxBytesErr):
+		WriteError(w, http.StatusRequestEntityTooLarge, errors.New("request body too large"), message)
 	case errors.Is(err, exception.ErrBadRequest):
 		WriteError(w, http.StatusBadRequest, err, message)
 	case errors.Is(err, exception.ErrUnauthorized):
@@ -70,6 +124,9 @@ func DecodeJSON(r *http.Request, target any, maxBytes int64) error {
 	if maxBytes <= 0 {
 		maxBytes = 1 << 20 // 1MB default
 	}
+	if r.Body == nil {
+		return io.EOF
+	}
 	r.Body = http.MaxBytesReader(nil, r.Body, maxBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
@@ -77,7 +134,7 @@ func DecodeJSON(r *http.Request, target any, maxBytes int64) error {
 	if err := dec.Decode(target); err != nil {
 		return err
 	}
-	if dec.More() {
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return errors.New("extra data after JSON payload")
 	}
 	return nil
