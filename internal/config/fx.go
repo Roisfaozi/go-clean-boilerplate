@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"go.uber.org/fx"
@@ -72,6 +73,7 @@ var RuntimeFxModule = fx.Module("runtime",
 		provideTenantMiddleware,
 		provideWebSocketController,
 		provideTusHandler,
+		provideMemoryRateLimiter,
 		provideStdRouter,
 		provideHTTPServer,
 		provideApplication,
@@ -93,6 +95,8 @@ type lifecycleHooks struct {
 	StopScheduler    func()
 	StartProcessor   func()
 	StopProcessor    func()
+	StartRateLimiter func()
+	StopRateLimiter  func()
 	StartBroadcaster func()
 	StopBroadcaster  func()
 	StartWS          func()
@@ -168,6 +172,20 @@ func registerLifecycleHooks(lc fx.Lifecycle, hooks lifecycleHooks) {
 		OnStop: func(ctx context.Context) error {
 			if hooks.StopBroadcaster != nil {
 				hooks.StopBroadcaster()
+			}
+			return nil
+		},
+	})
+	lc.Append(fx.Hook{
+		OnStart: func(ctx context.Context) error {
+			if hooks.StartRateLimiter != nil {
+				hooks.StartRateLimiter()
+			}
+			return nil
+		},
+		OnStop: func(ctx context.Context) error {
+			if hooks.StopRateLimiter != nil {
+				hooks.StopRateLimiter()
 			}
 			return nil
 		},
@@ -336,6 +354,18 @@ func registerAppLifecycleWithListener(
 				return
 			}
 			app.stopBroadcaster()
+		},
+		StartRateLimiter: func() {
+			if app == nil || app.memoryRateLimiter == nil {
+				return
+			}
+			app.memoryRateLimiter.StartCleanup(context.Background(), time.Minute, 3*time.Minute)
+		},
+		StopRateLimiter: func() {
+			if app == nil {
+				return
+			}
+			app.stopMemoryRateLimiter()
 		},
 		StartWS: func() {
 			if app == nil || app.wsManager == nil {

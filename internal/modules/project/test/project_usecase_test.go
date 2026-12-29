@@ -150,6 +150,22 @@ func TestProjectUseCase_GetByID_NotFound(t *testing.T) {
 	deps.Repo.AssertExpectations(t)
 }
 
+func TestProjectUseCase_GetByID_RepositoryError(t *testing.T) {
+	deps, uc := setupProjectTest()
+	ctx := context.Background()
+
+	dbErr := errors.New("mysql connection lost")
+	deps.Repo.On("GetByID", ctx, "p1").Return(nil, dbErr).Once()
+
+	result, err := uc.GetProjectByID(ctx, "p1")
+
+	assert.Error(t, err)
+	assert.ErrorIs(t, err, dbErr)
+	assert.NotErrorIs(t, err, exception.ErrNotFound)
+	assert.Nil(t, result)
+	deps.Repo.AssertExpectations(t)
+}
+
 // === UpdateProject Tests ===
 
 func stringPtr(s string) *string { return &s }
@@ -211,6 +227,24 @@ func TestProjectUseCase_Update_NotFound(t *testing.T) {
 	assert.Error(t, err)
 	assert.ErrorIs(t, err, exception.ErrNotFound)
 	assert.Nil(t, result)
+	deps.Repo.AssertExpectations(t)
+}
+
+func TestProjectUseCase_Update_GetByIDRepositoryError(t *testing.T) {
+	deps, uc := setupProjectTest()
+	ctx := context.Background()
+
+	dbErr := errors.New("mysql deadlock")
+	deps.Repo.On("GetByID", ctx, "p1").Return(nil, dbErr).Once()
+
+	req := model.UpdateProjectRequest{Name: stringPtr("Updated")}
+	result, err := uc.UpdateProject(ctx, "p1", req)
+
+	assert.Error(t, err)
+	assert.ErrorIs(t, err, dbErr)
+	assert.NotErrorIs(t, err, exception.ErrNotFound)
+	assert.Nil(t, result)
+	deps.Repo.AssertNotCalled(t, "Update", mock.Anything, mock.Anything)
 	deps.Repo.AssertExpectations(t)
 }
 
@@ -298,5 +332,20 @@ func TestProjectUseCase_Delete_NotFound_NoOp(t *testing.T) {
 	err := uc.DeleteProject(ctx, "p1")
 
 	assert.NoError(t, err)
+	deps.Repo.AssertExpectations(t)
+}
+
+func TestProjectUseCase_Delete_GetByIDRepositoryError(t *testing.T) {
+	deps, uc := setupProjectTest()
+	ctx := context.Background()
+
+	dbErr := errors.New("mysql read timeout")
+	deps.Repo.On("GetByID", ctx, "p1").Return(nil, dbErr).Once()
+
+	err := uc.DeleteProject(ctx, "p1")
+
+	assert.Error(t, err)
+	assert.ErrorIs(t, err, dbErr)
+	deps.Repo.AssertNotCalled(t, "Delete", mock.Anything, mock.Anything)
 	deps.Repo.AssertExpectations(t)
 }

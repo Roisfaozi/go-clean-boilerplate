@@ -4,25 +4,53 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/delivery"
+	"github.com/Roisfaozi/go-clean-boilerplate/pkg/database"
+	"github.com/Roisfaozi/go-clean-boilerplate/pkg/exception"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/response"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 )
 
+const (
+	DefaultMaxJSONBodyBytes    int64 = 1 << 20   // 1 MiB
+	DefaultMaxWebhookBodyBytes int64 = 256 << 10 // 256 KiB
+	DefaultMaxAvatarBodyBytes  int64 = 4 << 20   // 4 MiB (2 MiB file + multipart overhead)
+
+	idempotencyLockTTL = 10 * time.Second
+)
+
+// releaseIdempotencyLockScript atomically deletes the lock only when its value matches the owner token.
+var releaseIdempotencyLockScript = redis.NewScript(`
+	if redis.call("GET", KEYS[1]) == ARGV[1] then
+		return redis.call("DEL", KEYS[1])
+	end
+	return 0
+`)
+
+var idempotencySegmentReplacer = strings.NewReplacer(
+	"%", "%25",
+	":", "%3A",
+	" ", "%20",
+)
+
 type IdempotencyResponse struct {
-	Status  int               `json:"status"`
-	Headers map[string]string `json:"headers"`
-	Body    []byte            `json:"body"`
+	PayloadHash string            `json:"payload_hash"`
+	Status      int               `json:"status"`
+	Headers     map[string]string `json:"headers"`
+	Body        []byte            `json:"body"`
 }
 
 type idempotencyResponseRecorder struct {
@@ -67,7 +95,111 @@ func (w *idempotencyResponseRecorder) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-func writeIdempotencyReplay(w http.ResponseWriter, cachedResp *IdempotencyResponse) {
+func writePayloadTooLarge(w http.ResponseWriter) {
+	response.WriteError(w, http.StatusRequestEntityTooLarge, errors.New("request body too large"), "request body exceeds maximum allowed size")
+}
+
+func readAndCheckBodyLimit(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, bool) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxJSONBodyBytes
+	}
+	if r.ContentLength > maxBytes {
+		writePayloadTooLarge(w)
+		return nil, false
+	}
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil, true
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writePayloadTooLarge(w)
+			return nil, false
+		}
+		response.WriteError(w, http.StatusBadRequest, exception.ErrBadRequest, "failed to read request body")
+		return nil, false
+	}
+
+	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	r.ContentLength = int64(len(bodyBytes))
+	return bodyBytes, true
+}
+
+// HTTPBodyLimitMiddleware enforces a maximum request body size before downstream readers run,
+// returning 413 Request Entity Too Large for both oversized Content-Length and chunked bodies.
+func HTTPBodyLimitMiddleware(maxBytes int64) delivery.Middleware {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxJSONBodyBytes
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, ok := readAndCheckBodyLimit(w, r, maxBytes); !ok {
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func sanitizeIdempotencySegment(segment string) string {
+	return idempotencySegmentReplacer.Replace(segment)
+}
+
+func buildIdempotencyKeys(r *http.Request, idempotencyKey string) (cacheKey, lockKey string) {
+	tenantID := database.GetOrganizationID(r.Context())
+	if tenantID == "" {
+		tenantID, _ = delivery.GetContextString(r.Context(), delivery.OrganizationIDKey)
+	}
+	if tenantID == "" {
+		tenantID = "anon"
+	}
+
+	actorID, _ := delivery.GetContextString(r.Context(), delivery.UserIDKey)
+	if actorID == "" {
+		actorID, _ = delivery.GetContextString(r.Context(), delivery.APIKeyIDKey)
+	}
+	if actorID == "" {
+		actorID = "anon"
+	}
+
+	route := r.Pattern
+	if route == "" {
+		route = r.URL.Path
+	} else if _, pattern, ok := strings.Cut(route, " "); ok {
+		route = pattern
+	}
+
+	suffix := fmt.Sprintf("%s:%s:%s:%s:%s",
+		sanitizeIdempotencySegment(tenantID),
+		sanitizeIdempotencySegment(actorID),
+		r.Method,
+		sanitizeIdempotencySegment(route),
+		sanitizeIdempotencySegment(idempotencyKey),
+	)
+	return "idempotency:" + suffix, "idempotency_lock:" + suffix
+}
+
+func newIdempotencyLockValue(payloadHash string) string {
+	var token [16]byte
+	_, _ = rand.Read(token[:])
+	return hex.EncodeToString(token[:]) + ":" + payloadHash
+}
+
+func extractLockPayloadHash(lockValue string) string {
+	if _, hash, ok := strings.Cut(lockValue, ":"); ok {
+		return hash
+	}
+	return lockValue
+}
+
+func writeIdempotencyReplayOrConflict(w http.ResponseWriter, cachedResp *IdempotencyResponse, payloadHash string) {
+	if cachedResp.PayloadHash != payloadHash {
+		response.WriteError(w, http.StatusConflict, exception.ErrConflict, "payload mismatch for same idempotency key")
+		return
+	}
 	for k, v := range cachedResp.Headers {
 		w.Header().Set(k, v)
 	}
@@ -83,8 +215,18 @@ func writeIdempotencyReplay(w http.ResponseWriter, cachedResp *IdempotencyRespon
 	_, _ = w.Write(cachedResp.Body)
 }
 
-// HTTPIdempotencyMiddleware deduplicates mutating requests (POST, PUT, PATCH) keyed by Idempotency-Key.
+// HTTPIdempotencyMiddleware deduplicates mutating requests (POST, PUT, PATCH) keyed by
+// (tenant, actor, method, route, Idempotency-Key) using DefaultMaxJSONBodyBytes as body limit.
 func HTTPIdempotencyMiddleware(rdb *redis.Client, log *logrus.Logger, ttl time.Duration) delivery.Middleware {
+	return HTTPIdempotencyMiddlewareWithMaxBytes(rdb, log, ttl, DefaultMaxJSONBodyBytes)
+}
+
+// HTTPIdempotencyMiddlewareWithMaxBytes deduplicates mutating requests with an explicit body size limit.
+func HTTPIdempotencyMiddlewareWithMaxBytes(rdb *redis.Client, log *logrus.Logger, ttl time.Duration, maxBytes int64) delivery.Middleware {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxJSONBodyBytes
+	}
+
 	return func(next http.Handler) http.Handler {
 		if rdb == nil {
 			return next
@@ -96,29 +238,24 @@ func HTTPIdempotencyMiddleware(rdb *redis.Client, log *logrus.Logger, ttl time.D
 				return
 			}
 
-			key := r.Header.Get("Idempotency-Key")
+			key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 			if key == "" {
 				next.ServeHTTP(w, r)
 				return
 			}
 
-			var bodyBytes []byte
-			if r.Body != nil {
-				var err error
-				bodyBytes, err = io.ReadAll(r.Body)
-				if err == nil {
-					r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
-				}
+			bodyBytes, ok := readAndCheckBodyLimit(w, r, maxBytes)
+			if !ok {
+				return
 			}
 
-			hasher := sha256.New()
-			hasher.Write(bodyBytes)
-			payloadHash := hex.EncodeToString(hasher.Sum(nil))
+			sum := sha256.Sum256(bodyBytes)
+			payloadHash := hex.EncodeToString(sum[:])
 
-			redisKey := "idempotency:" + key
-			lockKey := "idempotency_lock:" + key
+			redisKey, lockKey := buildIdempotencyKeys(r, key)
+			lockValue := newIdempotencyLockValue(payloadHash)
 
-			acquired, err := rdb.SetNX(r.Context(), lockKey, payloadHash, 10*time.Second).Result()
+			acquired, err := rdb.SetNX(r.Context(), lockKey, lockValue, idempotencyLockTTL).Result()
 			if err != nil {
 				if log != nil {
 					log.WithError(err).Error("Idempotency middleware: failed to acquire lock")
@@ -128,10 +265,12 @@ func HTTPIdempotencyMiddleware(rdb *redis.Client, log *logrus.Logger, ttl time.D
 			}
 
 			if !acquired {
-				existingHash, _ := rdb.Get(r.Context(), lockKey).Result()
-				if existingHash != payloadHash {
-					response.WriteError(w, http.StatusConflict, errors.New("idempotency key conflict"), "payload mismatch for same idempotency key")
-					return
+				existingLockVal, lockErr := rdb.Get(r.Context(), lockKey).Result()
+				if lockErr == nil && existingLockVal != "" {
+					if extractLockPayloadHash(existingLockVal) != payloadHash {
+						response.WriteError(w, http.StatusConflict, exception.ErrConflict, "payload mismatch for same idempotency key")
+						return
+					}
 				}
 
 				deadline := time.Now().Add(2 * time.Second)
@@ -143,7 +282,7 @@ func HTTPIdempotencyMiddleware(rdb *redis.Client, log *logrus.Logger, ttl time.D
 					if cacheErr == nil && cachedData != "" {
 						var cachedResp IdempotencyResponse
 						if err := json.Unmarshal([]byte(cachedData), &cachedResp); err == nil {
-							writeIdempotencyReplay(w, &cachedResp)
+							writeIdempotencyReplayOrConflict(w, &cachedResp, payloadHash)
 							return
 						}
 					}
@@ -156,19 +295,19 @@ func HTTPIdempotencyMiddleware(rdb *redis.Client, log *logrus.Logger, ttl time.D
 					}
 				}
 
-				response.WriteError(w, http.StatusConflict, errors.New("idempotency processing timeout"), "original request still processing")
+				response.WriteError(w, http.StatusConflict, exception.ErrConflict, "original request still processing")
 				return
 			}
 
 			defer func() {
-				_ = rdb.Del(context.WithoutCancel(r.Context()), lockKey).Err()
+				_ = releaseIdempotencyLockScript.Run(context.WithoutCancel(r.Context()), rdb, []string{lockKey}, lockValue).Err()
 			}()
 
 			cachedData, err := rdb.Get(r.Context(), redisKey).Result()
 			if err == nil && cachedData != "" {
 				var cachedResp IdempotencyResponse
 				if err := json.Unmarshal([]byte(cachedData), &cachedResp); err == nil {
-					writeIdempotencyReplay(w, &cachedResp)
+					writeIdempotencyReplayOrConflict(w, &cachedResp, payloadHash)
 					return
 				}
 			}
@@ -188,14 +327,17 @@ func HTTPIdempotencyMiddleware(rdb *redis.Client, log *logrus.Logger, ttl time.D
 				}
 
 				respToCache := IdempotencyResponse{
-					Status:  rec.statusCode,
-					Headers: headers,
-					Body:    rec.body.Bytes(),
+					PayloadHash: payloadHash,
+					Status:      rec.statusCode,
+					Headers:     headers,
+					Body:        rec.body.Bytes(),
 				}
 
 				cachedBytes, err := json.Marshal(respToCache)
 				if err == nil {
-					_ = rdb.Set(context.Background(), redisKey, cachedBytes, ttl).Err()
+					cacheCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+					defer cancel()
+					_ = rdb.Set(cacheCtx, redisKey, cachedBytes, ttl).Err()
 				}
 			}
 		})
