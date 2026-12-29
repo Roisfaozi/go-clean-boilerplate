@@ -13,11 +13,11 @@ on:
       - "internal/**"
       - "pkg/**"
       - "tests/**"
+      - "scripts/**"
       - "db/**"
       - "go.mod"
       - "go.sum"
       - "Makefile"
-      - "scripts/guard-time-conventions.sh"
       - ".github/workflows/ci-api.yml"
   pull_request:
     types: [opened, synchronize, reopened]
@@ -31,11 +31,11 @@ on:
       - "internal/**"
       - "pkg/**"
       - "tests/**"
+      - "scripts/**"
       - "db/**"
       - "go.mod"
       - "go.sum"
       - "Makefile"
-      - "scripts/guard-time-conventions.sh"
       - ".github/workflows/ci-api.yml"
 
 permissions:
@@ -64,7 +64,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.25.8"
+          go-version: "1.26.0"
           cache: true
 
       - name: Run Convention Guards
@@ -73,7 +73,8 @@ jobs:
       - name: Run Linter
         uses: golangci/golangci-lint-action@v9.2.0
         with:
-          version: latest
+          # Pinned to a deterministic Go 1.26-built release; never mutate files in CI.
+          version: v2.12.2
           args: --timeout=5m
 
   test-unit:
@@ -87,7 +88,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.25.8"
+          go-version: "1.26.0"
           cache: true
 
       - name: Install dependencies
@@ -116,7 +117,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.25.8"
+          go-version: "1.26.0"
           cache: true
 
       - name: Install dependencies
@@ -138,7 +139,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.25.8"
+          go-version: "1.26.0"
           cache: true
 
       - name: Install dependencies
@@ -161,7 +162,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.25.8"
+          go-version: "1.26.0"
           cache: true
 
       - name: Install dependencies
@@ -172,6 +173,26 @@ jobs:
         env:
           DOCKER_HOST: unix:///var/run/docker.sock
           GOFLAGS: -p=2 -parallel=2
+
+  benchmark:
+    name: Benchmarks
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.0"
+          cache: true
+
+      - name: Install dependencies
+        run: go mod download
+
+      - name: Run Benchmarks
+        run: make bench
 
   build-check:
     name: Build & Compilation Check
@@ -184,10 +205,10 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.25.8"
+          go-version: "1.26.0"
           cache: true
 
-      - name: Dry Run Build API & Generator
+      - name: Dry Run Build
         run: |
-          go build -v -o /dev/null ./cmd/api/main.go
-          go build -v -o /dev/null ./cmd/gen/main.go
+          go build -v -o /dev/null ./cmd/api
+          go build -v -o /dev/null ./cmd/gen

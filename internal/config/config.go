@@ -18,6 +18,9 @@ const (
 	defaultLogLevel                      = "info"
 	defaultMySQLHost                     = "localhost"
 	defaultMySQLPort                     = 3306
+	defaultMySQLIdleConnection           = 10
+	defaultMySQLMaxConnection            = 25
+	defaultMySQLMaxLifeTimeConnection    = 300
 	defaultRedisAddr                     = "localhost:6379"
 	defaultJWTAccessDuration             = "15m"
 	defaultJWTRefreshDuration            = "24h"
@@ -56,6 +59,7 @@ const (
 	defaultTusBasePath                   = "/api/v1/upload/files/"
 	defaultPprofEnabled                  = false
 	defaultPprofPort                     = 6060
+	defaultWorkerSchedulerEnabled        = true
 	defaultTelemetryServiceName          = "go-clean-api"
 	defaultTelemetryCollectorURL         = "localhost:4317"
 	defaultAppEnvDevelopment             = "development"
@@ -86,7 +90,12 @@ type AppConfig struct {
 	Telemetry      TelemetryConfig      `mapstructure:"otel"`
 	Tus            TusConfig            `mapstructure:"tus"`
 	Pprof          PprofConfig          `mapstructure:"pprof"`
+	Worker         WorkerConfig         `mapstructure:"worker"`
 	SSO            SSOConfig            `mapstructure:"sso"`
+}
+
+type WorkerConfig struct {
+	SchedulerEnabled bool `mapstructure:"scheduler_enabled"`
 }
 
 type SSOConfig struct {
@@ -271,6 +280,9 @@ func NewConfig() (*AppConfig, error) {
 	v.SetDefault("log.level", defaultLogLevel)
 	v.SetDefault("mysql.host", defaultMySQLHost)
 	v.SetDefault("mysql.port", defaultMySQLPort)
+	v.SetDefault("mysql.idle_connection", defaultMySQLIdleConnection)
+	v.SetDefault("mysql.max_connection", defaultMySQLMaxConnection)
+	v.SetDefault("mysql.max_life_time_connection", defaultMySQLMaxLifeTimeConnection)
 	v.SetDefault("redis.addr", defaultRedisAddr)
 	v.SetDefault("jwt.access_duration", defaultJWTAccessDuration)
 	v.SetDefault("jwt.refresh_duration", defaultJWTRefreshDuration)
@@ -318,6 +330,7 @@ func NewConfig() (*AppConfig, error) {
 	v.SetDefault("tus.base_path", defaultTusBasePath)
 	v.SetDefault("pprof.enabled", defaultPprofEnabled)
 	v.SetDefault("pprof.port", defaultPprofPort)
+	v.SetDefault("worker.scheduler_enabled", defaultWorkerSchedulerEnabled)
 
 	var cfg AppConfig
 	if err := v.Unmarshal(&cfg); err != nil {
@@ -344,6 +357,8 @@ func NewConfig() (*AppConfig, error) {
 
 	cfg.Pprof.Enabled = v.GetBool("pprof.enabled")
 	cfg.Pprof.Port = v.GetInt("pprof.port")
+
+	cfg.Worker.SchedulerEnabled = v.GetBool("worker.scheduler_enabled")
 
 	cfg.JWT.AccessTokenSecret = v.GetString("jwt.access_secret")
 	cfg.JWT.RefreshTokenSecret = v.GetString("jwt.refresh_secret")

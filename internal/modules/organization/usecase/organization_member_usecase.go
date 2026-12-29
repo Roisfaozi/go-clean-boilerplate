@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/organization/entity"
@@ -25,7 +27,28 @@ import (
 	wsPkg "github.com/Roisfaozi/go-clean-boilerplate/pkg/ws"
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sync/singleflight"
 )
+
+const defaultInviteResendCooldown = 60 * time.Second
+
+type pendingInvitationFinder interface {
+	FindPendingByEmailAndOrg(ctx context.Context, email, orgID string) (*entity.InvitationToken, error)
+}
+
+type pendingInviteRecord struct {
+	memberID       string
+	userID         string
+	organizationID string
+	roleID         string
+	sentAt         time.Time
+	expiresAt      time.Time
+}
+
+type keyedInviteMutex struct {
+	mu   sync.Mutex
+	refs int
+}
 
 type organizationMemberUseCase struct {
 	log             *logrus.Logger
@@ -40,6 +63,135 @@ type organizationMemberUseCase struct {
 	orgReader       IOrganizationReader
 	frontendBaseURL string
 	roleRepo        roleRepo.RoleRepository
+
+	inviteLocksMu sync.Mutex
+	inviteLocks   map[string]*keyedInviteMutex
+	acceptGroup   singleflight.Group
+
+	inviteStateMu        sync.Mutex
+	inviteResendCooldown time.Duration
+	pendingInvites       map[string]pendingInviteRecord
+}
+
+func inviteTargetKey(orgID, email string) string {
+	return orgID + ":" + strings.ToLower(strings.TrimSpace(email))
+}
+
+func (uc *organizationMemberUseCase) SetInviteResendCooldown(d time.Duration) {
+	uc.inviteStateMu.Lock()
+	uc.inviteResendCooldown = d
+	uc.inviteStateMu.Unlock()
+}
+
+func (uc *organizationMemberUseCase) getInviteResendCooldown() time.Duration {
+	uc.inviteStateMu.Lock()
+	defer uc.inviteStateMu.Unlock()
+	return uc.inviteResendCooldown
+}
+
+func (uc *organizationMemberUseCase) getPendingInvite(key string) (pendingInviteRecord, bool) {
+	uc.inviteStateMu.Lock()
+	defer uc.inviteStateMu.Unlock()
+	if uc.pendingInvites == nil {
+		return pendingInviteRecord{}, false
+	}
+	rec, ok := uc.pendingInvites[key]
+	return rec, ok
+}
+
+func (uc *organizationMemberUseCase) setPendingInvite(key string, rec pendingInviteRecord) {
+	uc.inviteStateMu.Lock()
+	defer uc.inviteStateMu.Unlock()
+	if uc.pendingInvites == nil {
+		uc.pendingInvites = make(map[string]pendingInviteRecord)
+	}
+	if len(uc.pendingInvites) > 1024 {
+		now := time.Now()
+		for k, existing := range uc.pendingInvites {
+			if !existing.expiresAt.After(now) {
+				delete(uc.pendingInvites, k)
+			}
+		}
+	}
+	uc.pendingInvites[key] = rec
+}
+
+func (uc *organizationMemberUseCase) clearPendingInvite(orgID, email string) {
+	if orgID == "" || email == "" {
+		return
+	}
+	key := inviteTargetKey(orgID, email)
+	uc.inviteStateMu.Lock()
+	delete(uc.pendingInvites, key)
+	uc.inviteStateMu.Unlock()
+}
+
+func (uc *organizationMemberUseCase) clearPendingInviteByUser(orgID, userID string) {
+	if orgID == "" || userID == "" {
+		return
+	}
+	uc.inviteStateMu.Lock()
+	for k, rec := range uc.pendingInvites {
+		if rec.organizationID == orgID && rec.userID == userID {
+			delete(uc.pendingInvites, k)
+		}
+	}
+	uc.inviteStateMu.Unlock()
+}
+
+func (uc *organizationMemberUseCase) findActivePendingInvite(ctx context.Context, orgID, email, targetUserID string) (pendingInviteRecord, bool, error) {
+	key := inviteTargetKey(orgID, email)
+	if finder, ok := uc.invitationRepo.(pendingInvitationFinder); ok {
+		inv, err := finder.FindPendingByEmailAndOrg(ctx, email, orgID)
+		if err != nil {
+			if errors.Is(err, exception.ErrNotFound) {
+				return pendingInviteRecord{}, false, nil
+			}
+			return pendingInviteRecord{}, false, err
+		}
+		if inv == nil {
+			return pendingInviteRecord{}, false, nil
+		}
+		cached, _ := uc.getPendingInvite(key)
+		return pendingInviteRecord{
+			memberID:       cached.memberID,
+			userID:         targetUserID,
+			organizationID: inv.OrganizationID,
+			roleID:         inv.RoleID,
+			sentAt:         time.UnixMilli(inv.CreatedAt),
+			expiresAt:      time.UnixMilli(inv.ExpiresAt),
+		}, true, nil
+	}
+
+	rec, ok := uc.getPendingInvite(key)
+	return rec, ok, nil
+}
+
+func (uc *organizationMemberUseCase) lockInviteTarget(orgID, email string) func() {
+	key := inviteTargetKey(orgID, email)
+
+	uc.inviteLocksMu.Lock()
+	if uc.inviteLocks == nil {
+		uc.inviteLocks = make(map[string]*keyedInviteMutex)
+	}
+	entry, ok := uc.inviteLocks[key]
+	if !ok {
+		entry = &keyedInviteMutex{}
+		uc.inviteLocks[key] = entry
+	}
+	entry.refs++
+	uc.inviteLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		uc.inviteLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(uc.inviteLocks, key)
+		}
+		uc.inviteLocksMu.Unlock()
+	}
 }
 
 // PresenceReader defines the read-only presence operations to avoid circular dependency
@@ -63,18 +215,20 @@ func NewOrganizationMemberUseCase(
 	roleRepo roleRepo.RoleRepository,
 ) OrganizationMemberUseCase {
 	return &organizationMemberUseCase{
-		log:             log,
-		tm:              tm,
-		memberRepo:      memberRepo,
-		orgRepo:         orgRepo,
-		invitationRepo:  invitationRepo,
-		userRepo:        userRepo,
-		taskDistributor: taskDistributor,
-		enforcer:        enforcer,
-		presence:        presence,
-		orgReader:       orgReader,
-		frontendBaseURL: frontendBaseURL,
-		roleRepo:        roleRepo,
+		log:                  log,
+		tm:                   tm,
+		memberRepo:           memberRepo,
+		orgRepo:              orgRepo,
+		invitationRepo:       invitationRepo,
+		userRepo:             userRepo,
+		taskDistributor:      taskDistributor,
+		enforcer:             enforcer,
+		presence:             presence,
+		orgReader:            orgReader,
+		frontendBaseURL:      frontendBaseURL,
+		roleRepo:             roleRepo,
+		inviteResendCooldown: defaultInviteResendCooldown,
+		pendingInvites:       make(map[string]pendingInviteRecord),
 	}
 }
 
@@ -93,8 +247,15 @@ func (uc *organizationMemberUseCase) resolveOrganizationRole(ctx context.Context
 
 // InviteMember invites a user to an organization
 func (uc *organizationMemberUseCase) InviteMember(ctx context.Context, orgID string, request *model.InviteMemberRequest) (*model.MemberResponse, error) {
+	unlock := uc.lockInviteTarget(orgID, request.Email)
+	defer unlock()
+
 	var result *model.MemberResponse
 	var targetUserID string
+	var newPending *pendingInviteRecord
+	suppressed := false
+	cooldown := uc.getInviteResendCooldown()
+	inviteKey := inviteTargetKey(orgID, request.Email)
 
 	err := uc.tm.WithinTransaction(ctx, func(txCtx context.Context) error {
 		org, _, _, err := uc.authorizeMemberManagement(txCtx, orgID)
@@ -143,6 +304,33 @@ func (uc *organizationMemberUseCase) InviteMember(ctx context.Context, orgID str
 			return exception.ErrConflict
 		}
 
+		now := time.Now()
+		if existingStatus == entity.MemberStatusInvited && cooldown > 0 {
+			pending, found, err := uc.findActivePendingInvite(txCtx, orgID, targetUser.Email, targetUser.ID)
+			if err != nil {
+				return err
+			}
+			if found &&
+				pending.expiresAt.After(now) &&
+				now.Sub(pending.sentAt) < cooldown &&
+				pending.roleID == targetRole.ID &&
+				(pending.userID == "" || pending.userID == targetUser.ID) {
+				memberID := pending.memberID
+				if memberID == "" {
+					memberID = uuid.New().String()
+				}
+				result = converter.MemberToResponse(&entity.OrganizationMember{
+					ID:             memberID,
+					OrganizationID: orgID,
+					UserID:         targetUser.ID,
+					RoleID:         targetRole.ID,
+					Status:         entity.MemberStatusInvited,
+				})
+				suppressed = true
+				return nil
+			}
+		}
+
 		// 4. Create or update member record for invited status
 		member := &entity.OrganizationMember{
 			ID:             uuid.New().String(),
@@ -170,14 +358,15 @@ func (uc *organizationMemberUseCase) InviteMember(ctx context.Context, orgID str
 		}
 		tokenString := hex.EncodeToString(tokenBytes)
 
+		expiresAt := now.Add(48 * time.Hour)
 		invitation := &entity.InvitationToken{
 			ID:             uuid.New().String(),
 			OrganizationID: orgID,
 			Email:          targetUser.Email,
 			Token:          tokenString,
 			RoleID:         targetRole.ID,
-			ExpiresAt:      time.Now().Add(48 * time.Hour).UnixMilli(), // 48 hours expiry
-			CreatedAt:      time.Now().UnixMilli(),
+			ExpiresAt:      expiresAt.UnixMilli(), // 48 hours expiry
+			CreatedAt:      now.UnixMilli(),
 		}
 
 		// Clean up old invitations for this email/org
@@ -204,6 +393,14 @@ func (uc *organizationMemberUseCase) InviteMember(ctx context.Context, orgID str
 			}
 		}
 
+		newPending = &pendingInviteRecord{
+			memberID:       member.ID,
+			userID:         targetUser.ID,
+			organizationID: orgID,
+			roleID:         targetRole.ID,
+			sentAt:         now,
+			expiresAt:      expiresAt,
+		}
 		result = converter.MemberToResponse(member)
 		return nil
 	})
@@ -212,6 +409,13 @@ func (uc *organizationMemberUseCase) InviteMember(ctx context.Context, orgID str
 		return nil, err
 	}
 
+	if suppressed {
+		return result, nil
+	}
+
+	if newPending != nil {
+		uc.setPendingInvite(inviteKey, *newPending)
+	}
 	uc.invalidateMembershipCache(ctx, orgID, targetUserID)
 
 	return result, nil
@@ -239,6 +443,8 @@ func (uc *organizationMemberUseCase) GetMembers(ctx context.Context, orgID strin
 // UpdateMember updates a member's role or status
 func (uc *organizationMemberUseCase) UpdateMember(ctx context.Context, orgID, userID string, request *model.UpdateMemberRequest) (*model.MemberResponse, error) {
 	var result *model.MemberResponse
+	roleChanged := false
+	statusChanged := false
 
 	err := uc.tm.WithinTransaction(ctx, func(txCtx context.Context) error {
 		org, _, _, err := uc.authorizeMemberManagement(txCtx, orgID)
@@ -276,22 +482,25 @@ func (uc *organizationMemberUseCase) UpdateMember(ctx context.Context, orgID, us
 			return exception.ErrInternalServer
 		}
 
-		// Update role if provided
-		if newRole != nil {
+		roleChanged = newRole != nil && member.RoleID != newRole.ID
+		statusChanged = request.Status != "" && member.Status != request.Status
+
+		// Update role if changed
+		if roleChanged {
 			if err := uc.memberRepo.UpdateMemberRole(txCtx, orgID, userID, newRole.ID); err != nil {
 				return err
 			}
 		}
 
-		// Update status if provided
-		if request.Status != "" {
+		// Update status if changed
+		if statusChanged {
 			if err := uc.memberRepo.UpdateMemberStatus(txCtx, orgID, userID, request.Status); err != nil {
 				return err
 			}
 		}
 
 		// Update Casbin grouping policy if role changed
-		if newRole != nil && uc.enforcer != nil {
+		if roleChanged && uc.enforcer != nil {
 			enf := uc.enforcer.WithContext(txCtx)
 			if _, err := enf.RemoveFilteredGroupingPolicy(0, userID, oldRoleName, orgID); err != nil {
 				uc.log.WithError(err).Error("Failed to remove old Casbin grouping policy")
@@ -322,132 +531,148 @@ func (uc *organizationMemberUseCase) UpdateMember(ctx context.Context, orgID, us
 		return nil, err
 	}
 
-	uc.reloadPolicyAfterCommit(ctx)
-	uc.invalidateMembershipCache(ctx, orgID, userID)
+	if roleChanged {
+		uc.reloadPolicyAfterCommit(ctx)
+	}
+	if roleChanged || statusChanged {
+		uc.invalidateMembershipCache(ctx, orgID, userID)
+	}
 
 	return result, nil
 }
 
 // AcceptInvitation accepts an invitation and activates the user if needed
 func (uc *organizationMemberUseCase) AcceptInvitation(ctx context.Context, request *model.AcceptInvitationRequest) error {
-	var orgID string
-	var userID string
+	_, err, _ := uc.acceptGroup.Do(request.Token, func() (interface{}, error) {
+		var orgID string
+		var userID string
+		var invitedEmail string
+		policyChanged := false
 
-	err := uc.tm.WithinTransaction(ctx, func(txCtx context.Context) error {
-		// 1. Find Invitation
-		invitation, err := uc.invitationRepo.FindByToken(txCtx, request.Token)
-		if err != nil {
-			return exception.ErrUnauthorized // Token invalid or not found
-		}
-		if invitation == nil {
-			return exception.ErrUnauthorized
-		}
-
-		// 2. Check Expiry
-		if invitation.ExpiresAt < time.Now().UnixMilli() {
-			return exception.ErrUnauthorized // Token expired
-		}
-
-		// 3. Find User
-		user, err := uc.userRepo.FindByEmail(txCtx, invitation.Email)
-		if err != nil {
-			return err
-		}
-		if user == nil {
-			// Should not happen if invitation exists, as we create shadow user.
-			return exception.ErrNotFound
-		}
-
-		// 4. Update User if it's a shadow user (status "invited")
-		// NOTE: Assuming "invited" status. If user is already active, we just link to org.
-		if user.Status == "invited" {
-			if request.Password == "" {
-				return exception.ErrBadRequest // Password required for new user
+		err := uc.tm.WithinTransaction(ctx, func(txCtx context.Context) error {
+			// 1. Find Invitation
+			invitation, err := uc.invitationRepo.FindByToken(txCtx, request.Token)
+			if err != nil {
+				return exception.ErrUnauthorized // Token invalid or not found
+			}
+			if invitation == nil {
+				return exception.ErrUnauthorized
 			}
 
-			hash, err := pkgUtil.HashPassword(request.Password)
+			// 2. Check Expiry
+			if invitation.ExpiresAt < time.Now().UnixMilli() {
+				return exception.ErrUnauthorized // Token expired
+			}
+
+			// 3. Find User
+			user, err := uc.userRepo.FindByEmail(txCtx, invitation.Email)
+			if err != nil {
+				return err
+			}
+			if user == nil {
+				// Should not happen if invitation exists, as we create shadow user.
+				return exception.ErrNotFound
+			}
+
+			// 4. Update User if it's a shadow user (status "invited")
+			// NOTE: Assuming "invited" status. If user is already active, we just link to org.
+			if user.Status == "invited" {
+				if request.Password == "" {
+					return exception.ErrBadRequest // Password required for new user
+				}
+
+				hash, err := pkgUtil.HashPassword(request.Password)
+				if err != nil {
+					return err
+				}
+
+				user.Password = hash
+				user.Status = "active"
+				if request.Name != "" {
+					user.Name = pkgUtil.SanitizeString(request.Name)
+				} else {
+					user.Name = user.Email // Default name
+				}
+				user.EmailVerifiedAt = new(int64)
+				*user.EmailVerifiedAt = time.Now().UnixMilli()
+
+				if err := uc.userRepo.Update(txCtx, user); err != nil {
+					return err
+				}
+			}
+
+			// 5. Resolve role to get role.Name for Casbin and role.ID for DB
+			role, err := uc.resolveOrganizationRole(txCtx, invitation.OrganizationID, invitation.RoleID)
+			if err != nil {
+				uc.log.WithContext(txCtx).Warnf("Failed to resolve organization role %s for invitation: %v", invitation.RoleID, err)
+				return exception.ErrUnauthorized
+			}
+
+			memberStatus, err := uc.memberRepo.GetMemberStatus(txCtx, invitation.OrganizationID, user.ID)
 			if err != nil {
 				return err
 			}
 
-			user.Password = hash
-			user.Status = "active"
-			if request.Name != "" {
-				user.Name = pkgUtil.SanitizeString(request.Name)
-			} else {
-				user.Name = user.Email // Default name
-			}
-			user.EmailVerifiedAt = new(int64)
-			*user.EmailVerifiedAt = time.Now().UnixMilli()
-
-			if err := uc.userRepo.Update(txCtx, user); err != nil {
-				return err
-			}
-		}
-
-		// 5. Resolve role to get role.Name for Casbin and role.ID for DB
-		role, err := uc.resolveOrganizationRole(txCtx, invitation.OrganizationID, invitation.RoleID)
-		if err != nil {
-			uc.log.WithContext(txCtx).Warnf("Failed to resolve organization role %s for invitation: %v", invitation.RoleID, err)
-			return exception.ErrUnauthorized
-		}
-
-		memberStatus, err := uc.memberRepo.GetMemberStatus(txCtx, invitation.OrganizationID, user.ID)
-		if err != nil {
-			return err
-		}
-
-		switch memberStatus {
-		case entity.MemberStatusInvited:
-			if err := uc.memberRepo.UpdateMemberStatus(txCtx, invitation.OrganizationID, user.ID, entity.MemberStatusActive); err != nil {
-				return err
-			}
-			if uc.enforcer != nil {
-				if _, err := uc.enforcer.WithContext(txCtx).AddGroupingPolicy(user.ID, role.Name, invitation.OrganizationID); err != nil {
-					uc.log.WithError(err).Error("Failed to add Casbin grouping policy on accept")
-					return exception.ErrInternalServer
+			switch memberStatus {
+			case entity.MemberStatusInvited:
+				if err := uc.memberRepo.UpdateMemberStatus(txCtx, invitation.OrganizationID, user.ID, entity.MemberStatusActive); err != nil {
+					return err
+				}
+				if uc.enforcer != nil {
+					if _, err := uc.enforcer.WithContext(txCtx).AddGroupingPolicy(user.ID, role.Name, invitation.OrganizationID); err != nil {
+						uc.log.WithError(err).Error("Failed to add Casbin grouping policy on accept")
+						return exception.ErrInternalServer
+					}
+					policyChanged = true
+				}
+			case "":
+				member := &entity.OrganizationMember{
+					ID:             uuid.New().String(),
+					OrganizationID: invitation.OrganizationID,
+					UserID:         user.ID,
+					RoleID:         role.ID,
+					Status:         entity.MemberStatusActive,
+				}
+				if err := uc.memberRepo.AddMember(txCtx, member); err != nil {
+					return err
+				}
+				if uc.enforcer != nil {
+					if _, err := uc.enforcer.WithContext(txCtx).AddGroupingPolicy(user.ID, role.Name, invitation.OrganizationID); err != nil {
+						uc.log.WithError(err).Error("Failed to add Casbin grouping policy on accept")
+						return exception.ErrInternalServer
+					}
+					policyChanged = true
 				}
 			}
-		case "":
-			member := &entity.OrganizationMember{
-				ID:             uuid.New().String(),
-				OrganizationID: invitation.OrganizationID,
-				UserID:         user.ID,
-				RoleID:         role.ID,
-				Status:         entity.MemberStatusActive,
-			}
-			if err := uc.memberRepo.AddMember(txCtx, member); err != nil {
+			// If already active, do not add duplicate policy, just clean up token.
+			orgID = invitation.OrganizationID
+			userID = user.ID
+			invitedEmail = invitation.Email
+
+			// 6. Delete Invitation
+			if err := uc.invitationRepo.Delete(txCtx, invitation.ID); err != nil {
 				return err
 			}
-			if uc.enforcer != nil {
-				if _, err := uc.enforcer.WithContext(txCtx).AddGroupingPolicy(user.ID, role.Name, invitation.OrganizationID); err != nil {
-					uc.log.WithError(err).Error("Failed to add Casbin grouping policy on accept")
-					return exception.ErrInternalServer
-				}
-			}
-		}
-		// If already active, do not add duplicate policy, just clean up token.
-		orgID = invitation.OrganizationID
-		userID = user.ID
 
-		// 6. Delete Invitation
-		if err := uc.invitationRepo.Delete(txCtx, invitation.ID); err != nil {
-			return err
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 
-		return nil
+		uc.clearPendingInvite(orgID, invitedEmail)
+		if policyChanged {
+			uc.reloadPolicyAfterCommit(ctx)
+		}
+		uc.invalidateMembershipCache(ctx, orgID, userID)
+		return nil, nil
 	})
-	if err != nil {
-		return err
-	}
-
-	uc.reloadPolicyAfterCommit(ctx)
-	uc.invalidateMembershipCache(ctx, orgID, userID)
-	return nil
+	return err
 }
 
 // RemoveMember removes a member from an organization
 func (uc *organizationMemberUseCase) RemoveMember(ctx context.Context, orgID, userID string) error {
+	removed := false
 	err := uc.tm.WithinTransaction(ctx, func(txCtx context.Context) error {
 		org, _, _, err := uc.authorizeMemberManagement(txCtx, orgID)
 		if err != nil {
@@ -457,10 +682,13 @@ func (uc *organizationMemberUseCase) RemoveMember(ctx context.Context, orgID, us
 		// Check if member exists and lock row
 		member, err := uc.memberRepo.FindMemberForUpdate(txCtx, orgID, userID)
 		if err != nil {
+			if errors.Is(err, exception.ErrNotFound) {
+				return nil
+			}
 			return err
 		}
 		if member == nil {
-			return exception.ErrNotFound
+			return nil
 		}
 
 		// Prevent removing owner
@@ -482,12 +710,24 @@ func (uc *organizationMemberUseCase) RemoveMember(ctx context.Context, orgID, us
 			}
 		}
 
-		return uc.memberRepo.RemoveMember(txCtx, orgID, userID)
+		if err := uc.memberRepo.RemoveMember(txCtx, orgID, userID); err != nil {
+			if errors.Is(err, exception.ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		removed = true
+		return nil
 	})
 	if err != nil {
 		return err
 	}
 
+	if !removed {
+		return nil
+	}
+
+	uc.clearPendingInviteByUser(orgID, userID)
 	uc.reloadPolicyAfterCommit(ctx)
 	uc.invalidateMembershipCache(ctx, orgID, userID)
 	return nil

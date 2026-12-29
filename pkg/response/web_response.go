@@ -6,8 +6,10 @@ type WebResponseSuccess[T any] struct {
 }
 
 type WebResponseError[T any] struct {
-	Message string `json:"message,omitempty"`
-	Error   string `json:"error,omitempty"`
+	Message   string `json:"message,omitempty"`
+	Error     string `json:"error,omitempty"`
+	Code      string `json:"code,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
 }
 
 type PageResponse[T any] struct {

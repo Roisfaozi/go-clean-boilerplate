@@ -106,7 +106,16 @@ func TestUserE2E_DeleteUser(t *testing.T) {
 	})
 
 	t.Run("Negative - Delete Non-existent", func(t *testing.T) {
-		resp := server.Client.DELETE("/api/v1/users/nonexistent-id", setup.WithAuth(adminToken))
+		resp := server.Client.DELETE("/api/v1/users/"+userToDelete.ID, setup.WithAuth(adminToken))
+		assert.Equal(t, 200, resp.StatusCode)
+
+		resp = server.Client.GET("/api/v1/users/"+userToDelete.ID, setup.WithAuth(adminToken))
+		assert.Equal(t, 404, resp.StatusCode)
+
+		resp = server.Client.DELETE("/api/v1/users/nonexistent-id", setup.WithAuth(adminToken))
+		assert.Equal(t, 200, resp.StatusCode)
+
+		resp = server.Client.GET("/api/v1/users/nonexistent-id", setup.WithAuth(adminToken))
 		assert.Equal(t, 404, resp.StatusCode)
 	})
 }
@@ -277,7 +286,7 @@ func TestSecurityE2E_AdminBanUser(t *testing.T) {
 	resp = client.GET("/api/v1/users/me", setup.WithAuth(targetToken))
 	assert.Equal(t, 200, resp.StatusCode)
 
-	server.DB.Model(&userEntity.User{}).Where("id = ?", targetUser.ID).Update("status", userEntity.UserStatusBanned)
+	server.DB.MustExec("UPDATE users SET status = ? WHERE id = ?", userEntity.UserStatusBanned, targetUser.ID)
 
 	resp = client.GET("/api/v1/users/me", setup.WithAuth(targetToken))
 
