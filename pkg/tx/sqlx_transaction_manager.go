@@ -24,6 +24,11 @@ func NewSQLXTransactionManager(db *sqlx.DB, log *logrus.Logger) WithTransactionM
 }
 
 func (tm *SQLXTransactionManager) WithinTransaction(ctx context.Context, fn func(ctx context.Context) error) error {
+	if _, ok := DBTXFromContext(ctx); ok {
+		// Reuse active transaction; let the outer call own commit/rollback.
+		return fn(ctx)
+	}
+
 	tx, err := tm.DB.BeginTxx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)

@@ -36,6 +36,36 @@ func openSQLXDB(cfg *AppConfig) (*sqlx.DB, error) {
 	return sqlx.Open("mysql", dsn)
 }
 
+func normalizeMySQLPoolConfig(cfg MySqlConfig) (idleConns, maxOpenConns int, maxLifetime time.Duration) {
+	maxOpenConns = cfg.MaxConnection
+	if maxOpenConns <= 0 {
+		maxOpenConns = defaultMySQLMaxConnection
+	}
+
+	idleConns = cfg.IdleConnection
+	if idleConns <= 0 {
+		idleConns = defaultMySQLIdleConnection
+	}
+	if idleConns > maxOpenConns {
+		idleConns = maxOpenConns
+	}
+
+	lifetimeSeconds := cfg.MaxLifeTimeConnection
+	if lifetimeSeconds <= 0 {
+		lifetimeSeconds = defaultMySQLMaxLifeTimeConnection
+	}
+	maxLifetime = time.Duration(lifetimeSeconds) * time.Second
+
+	return idleConns, maxOpenConns, maxLifetime
+}
+
+func applySQLXPoolConfig(db *sqlx.DB, cfg MySqlConfig) {
+	idleConns, maxOpenConns, maxLifetime := normalizeMySQLPoolConfig(cfg)
+	db.SetMaxIdleConns(idleConns)
+	db.SetMaxOpenConns(maxOpenConns)
+	db.SetConnMaxLifetime(maxLifetime)
+}
+
 // NewSQLXDatabase creates and connects a new *sqlx.DB connection pool.
 func NewSQLXDatabase(cfg *AppConfig, log *logrus.Logger) (*sqlx.DB, error) {
 	db, err := openSQLXDB(cfg)
@@ -46,9 +76,7 @@ func NewSQLXDatabase(cfg *AppConfig, log *logrus.Logger) (*sqlx.DB, error) {
 		return nil, fmt.Errorf("failed to open database connection: %w", err)
 	}
 
-	db.SetMaxIdleConns(cfg.Mysql.IdleConnection)
-	db.SetMaxOpenConns(cfg.Mysql.MaxConnection)
-	db.SetConnMaxLifetime(time.Duration(cfg.Mysql.MaxLifeTimeConnection) * time.Second)
+	applySQLXPoolConfig(db, cfg.Mysql)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
