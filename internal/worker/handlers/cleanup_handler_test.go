@@ -12,7 +12,6 @@ import (
 	userMocks "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/user/test/mocks"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/handlers"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
-	"github.com/hibiken/asynq"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -45,7 +44,7 @@ func setupCleanupHandlerTest(t *testing.T) *cleanupTestDeps {
 func TestProcessCleanupExpiredTokens(t *testing.T) {
 	t.Run("Success", func(t *testing.T) {
 		deps := setupCleanupHandlerTest(t)
-		task := asynq.NewTask(tasks.TypeCleanupExpiredTokens, nil)
+		task := tasks.NewTask(tasks.TypeCleanupExpiredTokens, nil)
 
 		deps.AuthRepo.On("DeleteExpiredResetTokens", mock.Anything).Return(nil)
 
@@ -56,7 +55,7 @@ func TestProcessCleanupExpiredTokens(t *testing.T) {
 
 	t.Run("Failure", func(t *testing.T) {
 		deps := setupCleanupHandlerTest(t)
-		task := asynq.NewTask(tasks.TypeCleanupExpiredTokens, nil)
+		task := tasks.NewTask(tasks.TypeCleanupExpiredTokens, nil)
 
 		deps.AuthRepo.On("DeleteExpiredResetTokens", mock.Anything).Return(errors.New("db error"))
 
@@ -71,7 +70,7 @@ func TestProcessCleanupSoftDeletedEntities(t *testing.T) {
 		deps := setupCleanupHandlerTest(t)
 		payload := tasks.CleanupSoftDeletedEntitiesPayload{RetentionDays: 30}
 		jsonPayload, _ := json.Marshal(payload)
-		task := asynq.NewTask(tasks.TypeCleanupSoftDeletedEntities, jsonPayload)
+		task := tasks.NewTask(tasks.TypeCleanupSoftDeletedEntities, jsonPayload)
 
 		deps.UserRepo.On("HardDeleteSoftDeletedUsers", mock.Anything, 30).Return(nil)
 
@@ -82,7 +81,7 @@ func TestProcessCleanupSoftDeletedEntities(t *testing.T) {
 
 	t.Run("Unmarshal Error", func(t *testing.T) {
 		deps := setupCleanupHandlerTest(t)
-		task := asynq.NewTask(tasks.TypeCleanupSoftDeletedEntities, []byte("invalid json"))
+		task := tasks.NewTask(tasks.TypeCleanupSoftDeletedEntities, []byte("invalid json"))
 
 		err := deps.Handler.ProcessCleanupSoftDeletedEntities(context.Background(), task)
 		assert.Error(t, err)
@@ -92,7 +91,7 @@ func TestProcessCleanupSoftDeletedEntities(t *testing.T) {
 		deps := setupCleanupHandlerTest(t)
 		payload := tasks.CleanupSoftDeletedEntitiesPayload{RetentionDays: 30}
 		jsonPayload, _ := json.Marshal(payload)
-		task := asynq.NewTask(tasks.TypeCleanupSoftDeletedEntities, jsonPayload)
+		task := tasks.NewTask(tasks.TypeCleanupSoftDeletedEntities, jsonPayload)
 
 		deps.UserRepo.On("HardDeleteSoftDeletedUsers", mock.Anything, 30).Return(errors.New("db error"))
 
@@ -107,7 +106,7 @@ func TestProcessPruneAuditLogs(t *testing.T) {
 		deps := setupCleanupHandlerTest(t)
 		payload := tasks.PruneAuditLogsPayload{RetentionDays: 180}
 		jsonPayload, _ := json.Marshal(payload)
-		task := asynq.NewTask(tasks.TypePruneAuditLogs, jsonPayload)
+		task := tasks.NewTask(tasks.TypePruneAuditLogs, jsonPayload)
 
 		// We can't easily match the exact timestamp, so we use mock.MatchedBy or just mock.AnythingOfType("int64")
 		// Ideally we mock time.Now but that requires refactoring. For now assume it works if we check logic around it.
@@ -122,7 +121,7 @@ func TestProcessPruneAuditLogs(t *testing.T) {
 
 	t.Run("Unmarshal Error", func(t *testing.T) {
 		deps := setupCleanupHandlerTest(t)
-		task := asynq.NewTask(tasks.TypePruneAuditLogs, []byte("invalid json"))
+		task := tasks.NewTask(tasks.TypePruneAuditLogs, []byte("invalid json"))
 
 		err := deps.Handler.ProcessPruneAuditLogs(context.Background(), task)
 		assert.Error(t, err)
@@ -132,7 +131,7 @@ func TestProcessPruneAuditLogs(t *testing.T) {
 		deps := setupCleanupHandlerTest(t)
 		payload := tasks.PruneAuditLogsPayload{RetentionDays: 180}
 		jsonPayload, _ := json.Marshal(payload)
-		task := asynq.NewTask(tasks.TypePruneAuditLogs, jsonPayload)
+		task := tasks.NewTask(tasks.TypePruneAuditLogs, jsonPayload)
 
 		deps.AuditRepo.On("DeleteLogsOlderThan", mock.Anything, mock.AnythingOfType("int64")).Return(errors.New("db error"))
 

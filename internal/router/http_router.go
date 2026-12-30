@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"net/http"
+	"reflect"
 	"time"
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/delivery"
@@ -58,6 +59,19 @@ func chainNonNil(h http.Handler, middlewares ...delivery.Middleware) http.Handle
 	return delivery.Chain(h, filtered...)
 }
 
+// NATSHealthChecker reports whether the NATS client connection is currently active.
+type NATSHealthChecker interface {
+	IsConnected() bool
+}
+
+func isNilNATSChecker(c NATSHealthChecker) bool {
+	if c == nil {
+		return true
+	}
+	rv := reflect.ValueOf(c)
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
+}
+
 // SetupStdRouter wires all route handlers on a Go 1.25 standard http.ServeMux.
 func SetupStdRouter(
 	cfg StdRouterConfig,
@@ -82,6 +96,7 @@ func SetupStdRouter(
 	redisClient *redis.Client,
 	tusHandler *handler.Handler,
 	logger *logrus.Logger,
+	natsCheckers ...NATSHealthChecker,
 ) http.Handler {
 	mux := http.NewServeMux()
 
@@ -241,9 +256,9 @@ func SetupStdRouter(
 	}
 
 	// 1. Health, Docs & System
-	mux.Handle("GET /api/v1/health", systemChain(GetStdHealth(db, redisClient)))
+	mux.Handle("GET /api/v1/health", systemChain(GetStdHealth(db, redisClient, natsCheckers...)))
 	mux.Handle("GET /api/v1/health/live", systemChain(GetStdHealthLive()))
-	mux.Handle("GET /api/v1/health/ready", systemChain(GetStdHealthReady(db, redisClient)))
+	mux.Handle("GET /api/v1/health/ready", systemChain(GetStdHealthReady(db, redisClient, natsCheckers...)))
 
 	swaggerHandler := SwaggerHandler()
 	mux.Handle("GET /api/v1/docs", systemChain(swaggerHandler))
@@ -470,13 +485,13 @@ func GetStdHealthLive() http.HandlerFunc {
 // @Success      200  {object}  map[string]interface{}
 // @Failure      503  {object}  map[string]interface{}  "Service degraded"
 // @Router       /health/ready [get]
-func GetStdHealthReady(db *sqlx.DB, redisClient *redis.Client) http.HandlerFunc {
+func GetStdHealthReady(db *sqlx.DB, redisClient *redis.Client, natsCheckers ...NATSHealthChecker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
 		defer cancel()
 
 		ready := true
-		details := make(map[string]string, 2)
+		details := make(map[string]string, 3)
 
 		if db == nil {
 			ready = false
@@ -496,6 +511,15 @@ func GetStdHealthReady(db *sqlx.DB, redisClient *redis.Client) http.HandlerFunc 
 			details["redis"] = "DOWN"
 		} else {
 			details["redis"] = "UP"
+		}
+
+		if len(natsCheckers) > 0 {
+			if isNilNATSChecker(natsCheckers[0]) || !natsCheckers[0].IsConnected() {
+				ready = false
+				details["nats"] = "DOWN"
+			} else {
+				details["nats"] = "UP"
+			}
 		}
 
 		if !ready {
@@ -520,7 +544,7 @@ func GetStdHealthReady(db *sqlx.DB, redisClient *redis.Client) http.HandlerFunc 
 // @Produce      json
 // @Success      200  {object}  map[string]interface{}
 // @Router       /health [get]
-func GetStdHealth(db *sqlx.DB, redisClient *redis.Client) http.HandlerFunc {
+func GetStdHealth(db *sqlx.DB, redisClient *redis.Client, natsCheckers ...NATSHealthChecker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
 		defer cancel()
@@ -543,6 +567,15 @@ func GetStdHealth(db *sqlx.DB, redisClient *redis.Client) http.HandlerFunc {
 				details["redis"] = "DOWN"
 			} else {
 				details["redis"] = "UP"
+			}
+		}
+
+		if len(natsCheckers) > 0 && !isNilNATSChecker(natsCheckers[0]) {
+			if !natsCheckers[0].IsConnected() {
+				status = "DEGRADED"
+				details["nats"] = "DOWN"
+			} else {
+				details["nats"] = "UP"
 			}
 		}
 

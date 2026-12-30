@@ -12,7 +12,6 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/test/mocks"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/handlers"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
-	"github.com/hibiken/asynq"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -35,7 +34,7 @@ func TestAuditTaskHandler_ProcessTaskAuditLog(t *testing.T) {
 			Action: "CREATE",
 		}
 		b, _ := json.Marshal(payload)
-		task := asynq.NewTask(tasks.TypeAuditLogCreate, b)
+		task := tasks.NewTask(tasks.TypeAuditLogCreate, b)
 
 		uc.EXPECT().LogActivity(mock.Anything, payload).Return(nil)
 
@@ -46,7 +45,7 @@ func TestAuditTaskHandler_ProcessTaskAuditLog(t *testing.T) {
 
 	t.Run("Invalid Payload", func(t *testing.T) {
 		_, handler := setupAuditHandlerTest(t)
-		task := asynq.NewTask(tasks.TypeAuditLogCreate, []byte("invalid json"))
+		task := tasks.NewTask(tasks.TypeAuditLogCreate, []byte("invalid json"))
 
 		err := handler.ProcessTaskAuditLog(context.Background(), task)
 		assert.Error(t, err)
@@ -61,7 +60,7 @@ func TestAuditTaskHandler_ProcessTaskAuditLog(t *testing.T) {
 			Action: "CREATE",
 		}
 		b, _ := json.Marshal(payload)
-		task := asynq.NewTask(tasks.TypeAuditLogCreate, b)
+		task := tasks.NewTask(tasks.TypeAuditLogCreate, b)
 
 		expectedErr := errors.New("db error")
 		uc.EXPECT().LogActivity(mock.Anything, payload).Return(expectedErr)
@@ -87,7 +86,7 @@ func TestAuditTaskHandler_ProcessTaskAuditLogExport(t *testing.T) {
 			ToDate:         "2023-01-31",
 		}
 		b, _ := json.Marshal(payload)
-		task := asynq.NewTask(tasks.TypeAuditLogExport, b)
+		task := tasks.NewTask(tasks.TypeAuditLogExport, b)
 
 		uc.EXPECT().ExportLogs(mock.Anything, payload.FromDate, payload.ToDate, mock.AnythingOfType("func([]model.AuditLogResponse) error")).
 			RunAndReturn(func(ctx context.Context, from, to string, process func([]auditModel.AuditLogResponse) error) error {
@@ -110,7 +109,7 @@ func TestAuditTaskHandler_ProcessTaskAuditLogExport(t *testing.T) {
 
 	t.Run("Invalid Payload", func(t *testing.T) {
 		_, handler := setupAuditHandlerTest(t)
-		task := asynq.NewTask(tasks.TypeAuditLogExport, []byte("invalid json"))
+		task := tasks.NewTask(tasks.TypeAuditLogExport, []byte("invalid json"))
 
 		err := handler.ProcessTaskAuditLogExport(context.Background(), task)
 		assert.Error(t, err)
@@ -126,7 +125,7 @@ func TestAuditTaskHandler_ProcessTaskAuditLogExport(t *testing.T) {
 			ToDate:   "2023-01-31",
 		}
 		b, _ := json.Marshal(payload)
-		task := asynq.NewTask(tasks.TypeAuditLogExport, b)
+		task := tasks.NewTask(tasks.TypeAuditLogExport, b)
 
 		expectedErr := errors.New("export failed")
 		uc.EXPECT().ExportLogs(mock.Anything, payload.FromDate, payload.ToDate, mock.AnythingOfType("func([]model.AuditLogResponse) error")).Return(expectedErr)
@@ -144,7 +143,7 @@ func TestAuditTaskHandler_ProcessTaskAuditLogExport(t *testing.T) {
 			UserID: "user123",
 		}
 		b, _ := json.Marshal(payload)
-		task := asynq.NewTask(tasks.TypeAuditLogExport, b)
+		task := tasks.NewTask(tasks.TypeAuditLogExport, b)
 
 		expectedErr := errors.New("write error")
 		uc.EXPECT().ExportLogs(mock.Anything, payload.FromDate, payload.ToDate, mock.AnythingOfType("func([]model.AuditLogResponse) error")).

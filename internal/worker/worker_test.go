@@ -1,46 +1,10 @@
 package worker
 
 import (
-	"bytes"
-	"io"
 	"testing"
 
-	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 )
-
-func TestAsynqLogger(t *testing.T) {
-	var buf bytes.Buffer
-	logger := logrus.New()
-	logger.SetOutput(&buf)
-	logger.SetLevel(logrus.DebugLevel)
-
-	asynqLogger := NewAsynqLogger(logger)
-
-	t.Run("Debug", func(t *testing.T) {
-		buf.Reset()
-		asynqLogger.Debug("test debug message")
-		assert.Contains(t, buf.String(), "test debug message")
-	})
-
-	t.Run("Info", func(t *testing.T) {
-		buf.Reset()
-		asynqLogger.Info("test info message")
-		assert.Contains(t, buf.String(), "test info message")
-	})
-
-	t.Run("Warn", func(t *testing.T) {
-		buf.Reset()
-		asynqLogger.Warn("test warn message")
-		assert.Contains(t, buf.String(), "test warn message")
-	})
-
-	t.Run("Error", func(t *testing.T) {
-		buf.Reset()
-		asynqLogger.Error("test error message")
-		assert.Contains(t, buf.String(), "test error message")
-	})
-}
 
 func TestWorkerConfig(t *testing.T) {
 	cfg := WorkerConfig{
@@ -71,14 +35,4 @@ func TestSMTPConfig_Defaults(t *testing.T) {
 	assert.Empty(t, cfg.Password)
 	assert.Empty(t, cfg.FromSender)
 	assert.Empty(t, cfg.FromEmail)
-}
-
-func TestNewAsynqLogger_NotNil(t *testing.T) {
-	logger := logrus.New()
-	logger.SetOutput(io.Discard)
-
-	asynqLogger := NewAsynqLogger(logger)
-
-	assert.NotNil(t, asynqLogger)
-	assert.NotNil(t, asynqLogger.logger)
 }

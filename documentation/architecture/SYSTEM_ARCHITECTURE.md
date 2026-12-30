@@ -15,7 +15,7 @@ The project follows **Clean Architecture** principles to ensure independence fro
 - **Interface Adapters**:
   - **Repositories**: Data access (`sqlx` parameterized SQL, Redis).
   - **Controllers**: HTTP Handlers (stdlib `net/http` + `internal/delivery/http_handler.go`).
-- **Frameworks & Drivers**: The outermost layer (`net/http`, Uber `fx`, MySQL/`sqlx`, Redis, Asynq).
+- **Frameworks & Drivers**: The outermost layer (`net/http`, Uber `fx`, MySQL/`sqlx`, Redis, NATS JetStream).
 
 ---
 
@@ -37,7 +37,7 @@ The project follows **Clean Architecture** principles to ensure independence fro
 
 ### 🛠 Background Workers
 
-- **Engine**: Powered by `hibiken/asynq` (Redis-based).
+- **Engine**: Powered by NATS JetStream (`nats.go/jetstream`) with `gocron/v2` scheduler.
 - **Scheduler**: Automated maintenance (Token pruning, Soft-delete cleanup).
 - **Async Tasks**: Email simulation and heavy processing.
 
@@ -71,7 +71,7 @@ The project includes a modern frontend built with **Next.js 14**, providing a se
 ## 3. Communication Patterns
 
 - **Synchronous**: Standard RESTful API via Go stdlib `net/http` (`http.ServeMux`).
-- **Asynchronous**: Event-driven background tasks via Asynq.
+- **Asynchronous**: Event-driven background tasks via NATS JetStream.
 - **Real-time**:
   - **WebSockets**: Bidirectional, distributed scaling via Redis Pub/Sub.
   - **SSE**: Lightweight one-way server push.

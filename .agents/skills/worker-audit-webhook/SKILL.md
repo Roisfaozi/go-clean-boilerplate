@@ -1,6 +1,6 @@
 ---
 name: worker-audit-webhook
-description: Use when changing Asynq worker tasks, audit outbox or sync behavior, webhook dispatch, email jobs, cleanup jobs, scheduler behavior, or request side effects that enqueue background work in this Casbin repo.
+description: Use when changing NATS JetStream worker tasks, gocron/v2 scheduler, audit outbox or sync behavior, webhook dispatch, email jobs, cleanup jobs, or request side effects that enqueue background work in this Casbin repo.
 ---
 
 # Worker Audit Webhook

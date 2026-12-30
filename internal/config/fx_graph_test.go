@@ -13,7 +13,6 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/middleware"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/sse"
 	ws2 "github.com/Roisfaozi/go-clean-boilerplate/pkg/ws"
-	"github.com/hibiken/asynq"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -74,6 +73,10 @@ func TestLifecycleHookStartupAndShutdownOrder(t *testing.T) {
 				StopSSE: func() {
 					events = append(events, "sse:stop")
 				},
+				CloseNATS: func() error {
+					events = append(events, "nats:close")
+					return nil
+				},
 				CloseRedis: func() error {
 					events = append(events, "redis:close")
 					return nil
@@ -112,6 +115,7 @@ func TestLifecycleHookStartupAndShutdownOrder(t *testing.T) {
 		"broadcaster:stop",
 		"ws:stop",
 		"sse:stop",
+		"nats:close",
 		"redis:close",
 		"db:close",
 		"tracer:shutdown",
@@ -330,17 +334,16 @@ func TestRegisterAppLifecycle_MemoryRateLimiterStartAndStop(t *testing.T) {
 func TestProvideScheduler_HonorsConfigToggle(t *testing.T) {
 	logger := logrus.New()
 	logger.SetOutput(io.Discard)
-	redisOpt := asynq.RedisClientOpt{Addr: "127.0.0.1:6379"}
 
 	t.Run("returns nil when disabled", func(t *testing.T) {
 		cfg := &AppConfig{Worker: WorkerConfig{SchedulerEnabled: false}}
-		scheduler := provideScheduler(cfg, redisOpt, logger)
+		scheduler := provideScheduler(cfg, nil, logger)
 		assert.Nil(t, scheduler)
 	})
 
 	t.Run("returns registered scheduler when enabled", func(t *testing.T) {
 		cfg := &AppConfig{Worker: WorkerConfig{SchedulerEnabled: true}}
-		scheduler := provideScheduler(cfg, redisOpt, logger)
+		scheduler := provideScheduler(cfg, nil, logger)
 		require.NotNil(t, scheduler)
 	})
 }

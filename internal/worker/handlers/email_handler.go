@@ -12,7 +12,6 @@ import (
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/telemetry"
-	"github.com/hibiken/asynq"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 	"gopkg.in/gomail.v2"
@@ -159,7 +158,7 @@ func MaskEmail(email string) string {
 	return name + "@" + parts[1]
 }
 
-func (h *EmailTaskHandler) ProcessTaskSendEmail(ctx context.Context, task *asynq.Task) error {
+func (h *EmailTaskHandler) ProcessTaskSendEmail(ctx context.Context, task *tasks.Task) error {
 	var payload tasks.SendEmailPayload
 	if err := json.Unmarshal(task.Payload(), &payload); err != nil {
 		return fmt.Errorf("failed to unmarshal task payload: %w", err)

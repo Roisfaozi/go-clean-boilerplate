@@ -2,65 +2,55 @@ package worker_test
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/model"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
-	"github.com/alicebob/miniredis/v2"
-	"github.com/hibiken/asynq"
+	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 type distributorTestDeps struct {
-	distributor worker.TaskDistributor
-	mockRedis   *miniredis.Miniredis
+	nc          *nats.Conn
+	distributor *worker.NATSTaskDistributor
+	inspector   *worker.NATSInspector
 }
 
-func setupDistributorTest(t *testing.T) (*distributorTestDeps, func()) {
-	mr, err := miniredis.Run()
-	require.NoError(t, err)
-
-	redisOpt := asynq.RedisClientOpt{
-		Addr: mr.Addr(),
-	}
-
-	distributor := worker.NewRedisTaskDistributor(redisOpt)
-
-	cleanup := func() {
-		if redisDist, ok := distributor.(*worker.RedisTaskDistributor); ok {
-			_ = redisDist.Close()
-		}
-		mr.Close()
-	}
-
+func setupDistributorTest(t *testing.T) *distributorTestDeps {
+	t.Helper()
+	nc, js := startEmbeddedNATS(t)
 	return &distributorTestDeps{
-		distributor: distributor,
-		mockRedis:   mr,
-	}, cleanup
+		nc:          nc,
+		distributor: worker.NewNATSTaskDistributor(js),
+		inspector:   worker.NewNATSInspector(js),
+	}
 }
 
-func TestRedisTaskDistributor_DistributeTaskWebhookTrigger(t *testing.T) {
+func TestNATSTaskDistributor_DistributeTaskWebhookTrigger(t *testing.T) {
 	t.Run("Positive - Enqueue Webhook Trigger", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
+		deps := setupDistributorTest(t)
 		payload := tasks.WebhookTriggerPayload{
 			EventType: "user.created",
 			Payload:   `{"id": "123"}`,
 		}
 
-		err := deps.distributor.DistributeTaskWebhookTrigger(context.Background(), payload, asynq.MaxRetry(3))
-		assert.NoError(t, err)
+		err := deps.distributor.DistributeTaskWebhookTrigger(context.Background(), payload, tasks.MaxRetry(3))
+		require.NoError(t, err)
+
+		pending, err := deps.inspector.ListPendingTasks(context.Background(), "default", 10)
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		assert.Equal(t, tasks.TypeWebhookTrigger, pending[0].Type)
+		assert.Equal(t, 3, pending[0].MaxRetry)
 	})
 
 	t.Run("Negative - Closed Connection", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
-		if dist, ok := deps.distributor.(*worker.RedisTaskDistributor); ok {
-			_ = dist.Close()
-		}
+		deps := setupDistributorTest(t)
+		deps.nc.Close()
 
 		payload := tasks.WebhookTriggerPayload{
 			EventType: "user.deleted",
@@ -71,191 +61,122 @@ func TestRedisTaskDistributor_DistributeTaskWebhookTrigger(t *testing.T) {
 	})
 
 	t.Run("Edge - Empty Payload", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
-		payload := tasks.WebhookTriggerPayload{}
-		err := deps.distributor.DistributeTaskWebhookTrigger(context.Background(), payload)
-		assert.NoError(t, err)
-	})
-
-	t.Run("Vulnerability - Malicious Event String", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
-		payload := tasks.WebhookTriggerPayload{
-			EventType: "<script>alert(1)</script>",
-		}
-		err := deps.distributor.DistributeTaskWebhookTrigger(context.Background(), payload)
+		deps := setupDistributorTest(t)
+		err := deps.distributor.DistributeTaskWebhookTrigger(context.Background(), tasks.WebhookTriggerPayload{})
 		assert.NoError(t, err)
 	})
 }
 
-func TestRedisTaskDistributor_DistributeTaskSendEmail(t *testing.T) {
-	t.Run("Positive - Enqueue Email Task", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
+func TestNATSTaskDistributor_DistributeTaskSendEmail(t *testing.T) {
+	t.Run("Positive - Enqueue Send Email", func(t *testing.T) {
+		deps := setupDistributorTest(t)
 		payload := &tasks.SendEmailPayload{
 			To:      "test@example.com",
 			Subject: "Welcome",
-			Body:    "<h1>Welcome!</h1>",
+			Body:    "Hello World",
 		}
 
-		err := deps.distributor.DistributeTaskSendEmail(context.Background(), payload)
-		assert.NoError(t, err)
+		err := deps.distributor.DistributeTaskSendEmail(context.Background(), payload, tasks.Queue("critical"))
+		require.NoError(t, err)
+
+		pending, err := deps.inspector.ListPendingTasks(context.Background(), "critical", 10)
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		assert.Equal(t, tasks.TypeSendEmail, pending[0].Type)
+		assert.Equal(t, "critical", pending[0].Queue)
+
+		var decoded tasks.SendEmailPayload
+		require.NoError(t, json.Unmarshal(pending[0].Payload, &decoded))
+		assert.Equal(t, *payload, decoded)
 	})
 
-	t.Run("Negative - Closed Connection Error", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
-		if dist, ok := deps.distributor.(*worker.RedisTaskDistributor); ok {
-			_ = dist.Close()
-		}
-
-		err := deps.distributor.DistributeTaskSendEmail(context.Background(), &tasks.SendEmailPayload{})
-		assert.Error(t, err)
-	})
-
-	t.Run("Edge - Extremely Long Subject", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
-		longSubject := string(make([]byte, 10000))
-		payload := &tasks.SendEmailPayload{
-			To:      "test@example.com",
-			Subject: longSubject,
-			Body:    "Body",
-		}
-
-		err := deps.distributor.DistributeTaskSendEmail(context.Background(), payload)
-		assert.NoError(t, err)
-	})
-
-	t.Run("Positive - Enqueue Email Task with IdempotencyKey", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
-		payload := &tasks.SendEmailPayload{
-			To:             "test@example.com",
-			Subject:        "Welcome",
-			Body:           "<h1>Welcome!</h1>",
-			IdempotencyKey: "welcome:user-1",
-		}
-
-		err := deps.distributor.DistributeTaskSendEmail(context.Background(), payload)
-		assert.NoError(t, err)
-	})
-
-	t.Run("Negative - Nil Email Payload", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
-
+	t.Run("Negative - Nil Payload", func(t *testing.T) {
+		deps := setupDistributorTest(t)
 		err := deps.distributor.DistributeTaskSendEmail(context.Background(), nil)
 		assert.Error(t, err)
 	})
 
-	t.Run("Vulnerability - XSS in Email Body", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
-		payload := &tasks.SendEmailPayload{
-			To:      "test@example.com",
-			Subject: "Subject",
-			Body:    "<script>alert(1)</script><img src=x onerror=alert(1)>",
-		}
+	t.Run("Negative - Closed Connection", func(t *testing.T) {
+		deps := setupDistributorTest(t)
+		deps.nc.Close()
 
-		err := deps.distributor.DistributeTaskSendEmail(context.Background(), payload)
-		assert.NoError(t, err)
+		err := deps.distributor.DistributeTaskSendEmail(context.Background(), &tasks.SendEmailPayload{})
+		assert.Error(t, err)
 	})
 }
 
-func TestRedisTaskDistributor_DistributeTaskAuditLog(t *testing.T) {
+func TestNATSTaskDistributor_DistributeTaskAuditLog(t *testing.T) {
 	t.Run("Positive - Enqueue Audit Log", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
+		deps := setupDistributorTest(t)
 		payload := model.CreateAuditLogRequest{
-			UserID: "user_123",
+			UserID: "user-123",
 			Action: "LOGIN",
 		}
 
 		err := deps.distributor.DistributeTaskAuditLog(context.Background(), payload)
-		assert.NoError(t, err)
+		require.NoError(t, err)
+
+		pending, err := deps.inspector.ListPendingTasks(context.Background(), "default", 10)
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		assert.Equal(t, tasks.TypeAuditLogCreate, pending[0].Type)
 	})
 
-	t.Run("Negative - Connection Failure", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
-		if dist, ok := deps.distributor.(*worker.RedisTaskDistributor); ok {
-			_ = dist.Close()
-		}
+	t.Run("Negative - Closed Connection", func(t *testing.T) {
+		deps := setupDistributorTest(t)
+		deps.nc.Close()
 
 		err := deps.distributor.DistributeTaskAuditLog(context.Background(), model.CreateAuditLogRequest{})
 		assert.Error(t, err)
 	})
-
-	t.Run("Edge - Large Old/New Values", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
-		payload := model.CreateAuditLogRequest{
-			UserID: "user_123",
-			OldValues: map[string]interface{}{
-				"data": string(make([]byte, 5000)),
-			},
-		}
-
-		err := deps.distributor.DistributeTaskAuditLog(context.Background(), payload)
-		assert.NoError(t, err)
-	})
 }
 
-func TestRedisTaskDistributor_DistributeTaskAuditOutboxSync(t *testing.T) {
+func TestNATSTaskDistributor_DistributeTaskAuditOutboxSync(t *testing.T) {
 	t.Run("Positive - Enqueue Outbox Sync", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
+		deps := setupDistributorTest(t)
 		err := deps.distributor.DistributeTaskAuditOutboxSync(context.Background())
-		assert.NoError(t, err)
+		require.NoError(t, err)
+
+		pending, err := deps.inspector.ListPendingTasks(context.Background(), "default", 10)
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		assert.Equal(t, tasks.TypeAuditOutboxSync, pending[0].Type)
 	})
 
-	t.Run("Negative - Connection Failure", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
-		if dist, ok := deps.distributor.(*worker.RedisTaskDistributor); ok {
-			_ = dist.Close()
-		}
+	t.Run("Positive - Unique Deduplication Suppresses Duplicate And Allows After TTL", func(t *testing.T) {
+		deps := setupDistributorTest(t)
+		ctx := context.Background()
 
-		err := deps.distributor.DistributeTaskAuditOutboxSync(context.Background())
-		assert.Error(t, err)
+		require.NoError(t, deps.distributor.DistributeTaskAuditOutboxSync(ctx, tasks.Unique(150*time.Millisecond)))
+
+		err := deps.distributor.DistributeTaskAuditOutboxSync(ctx, tasks.Unique(150*time.Millisecond))
+		assert.ErrorIs(t, err, worker.ErrDuplicateTask)
+
+		time.Sleep(200 * time.Millisecond)
+
+		require.NoError(t, deps.distributor.DistributeTaskAuditOutboxSync(ctx, tasks.Unique(150*time.Millisecond)))
+
+		pending, err := deps.inspector.ListPendingTasks(ctx, "default", 10)
+		require.NoError(t, err)
+		assert.Len(t, pending, 2)
 	})
 }
 
-func TestRedisTaskDistributor_DistributeTaskAuditLogExport(t *testing.T) {
-	t.Run("Positive - Enqueue Export", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
+func TestNATSTaskDistributor_DistributeTaskAuditLogExport(t *testing.T) {
+	t.Run("Positive - Enqueue Export Task", func(t *testing.T) {
+		deps := setupDistributorTest(t)
 		payload := model.AuditLogExportPayload{
-			UserID:   "user_123",
-			FromDate: time.Now().Add(-24 * time.Hour).Format("2006-01-02"),
-			ToDate:   time.Now().Format("2006-01-02"),
+			UserID:   "user-1",
+			FromDate: "2026-01-01",
+			ToDate:   "2026-01-31",
 		}
 
-		err := deps.distributor.DistributeTaskAuditLogExport(context.Background(), payload)
-		assert.NoError(t, err)
-	})
+		err := deps.distributor.DistributeTaskAuditLogExport(context.Background(), payload, tasks.Queue("low"))
+		require.NoError(t, err)
 
-	t.Run("Negative - Connection Failure", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
-		if dist, ok := deps.distributor.(*worker.RedisTaskDistributor); ok {
-			_ = dist.Close()
-		}
-
-		err := deps.distributor.DistributeTaskAuditLogExport(context.Background(), model.AuditLogExportPayload{})
-		assert.Error(t, err)
-	})
-
-	t.Run("Vulnerability - SQLi format injection attempt", func(t *testing.T) {
-		deps, cleanup := setupDistributorTest(t)
-		defer cleanup()
-		payload := model.AuditLogExportPayload{
-			UserID: "user_123'; DROP TABLE users;--",
-		}
-
-		err := deps.distributor.DistributeTaskAuditLogExport(context.Background(), payload)
-		assert.NoError(t, err)
+		pending, err := deps.inspector.ListPendingTasks(context.Background(), "low", 10)
+		require.NoError(t, err)
+		require.Len(t, pending, 1)
+		assert.Equal(t, tasks.TypeAuditLogExport, pending[0].Type)
 	})
 }

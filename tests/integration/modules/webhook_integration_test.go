@@ -22,7 +22,6 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/handlers"
 	"github.com/Roisfaozi/go-clean-boilerplate/tests/integration/setup"
 	"github.com/go-playground/validator/v10"
-	"github.com/hibiken/asynq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,12 +31,12 @@ func TestWebhookIntegration_FullLifecycle(t *testing.T) {
 	defer env.Cleanup()
 
 	// Setup components
-	redisOpt := asynq.RedisClientOpt{Addr: env.RedisAddr}
-	distributor := worker.NewRedisTaskDistributor(redisOpt)
+	env.PurgeWorkerStreams(t)
+	distributor := worker.NewNATSTaskDistributor(env.JetStream)
 	webhookRepo := repository.NewWebhookRepository(env.SQLXDB, env.Logger)
 	webhookHandler := handlers.NewWebhookHandler(webhookRepo, env.Logger)
 	cleanupHandler := handlers.NewCleanupTaskHandler(nil, nil, nil, env.Logger)
-	processor := worker.NewRedisTaskProcessor(redisOpt, env.Logger, cleanupHandler, webhookHandler, nil, nil, worker.WorkerConfig{})
+	processor := worker.NewNATSTaskProcessor(env.JetStream, env.Logger, cleanupHandler, webhookHandler, nil, nil, worker.WorkerConfig{})
 	env.StartWorker(processor)
 
 	validate := validator.New()

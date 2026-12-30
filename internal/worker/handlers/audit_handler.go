@@ -11,7 +11,7 @@ import (
 
 	auditModel "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/model"
 	auditUseCase "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/usecase"
-	"github.com/hibiken/asynq"
+	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
 	"github.com/sirupsen/logrus"
 )
 
@@ -27,7 +27,7 @@ func NewAuditTaskHandler(logger *logrus.Logger, auditUC auditUseCase.AuditUseCas
 	}
 }
 
-func (h *AuditTaskHandler) ProcessTaskAuditLog(ctx context.Context, t *asynq.Task) error {
+func (h *AuditTaskHandler) ProcessTaskAuditLog(ctx context.Context, t *tasks.Task) error {
 	var payload auditModel.CreateAuditLogRequest
 	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
 		return fmt.Errorf("failed to unmarshal audit log payload: %w", err)
@@ -40,7 +40,7 @@ func (h *AuditTaskHandler) ProcessTaskAuditLog(ctx context.Context, t *asynq.Tas
 	return nil
 }
 
-func (h *AuditTaskHandler) ProcessTaskAuditLogExport(ctx context.Context, t *asynq.Task) error {
+func (h *AuditTaskHandler) ProcessTaskAuditLogExport(ctx context.Context, t *tasks.Task) error {
 	var payload auditModel.AuditLogExportPayload
 	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
 		return fmt.Errorf("failed to unmarshal audit log export payload: %w", err)

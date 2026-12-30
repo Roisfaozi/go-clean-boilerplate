@@ -92,6 +92,9 @@ func SetupTestServer(t *testing.T) *TestServer {
 			DB:       0,
 			PoolSize: 10,
 		},
+		NATS: config.NATSConfig{
+			URL: env.NATSURL,
+		},
 		JWT: config.JWTConfig{
 			AccessTokenSecret:    "test-access-secret-32-chars-long-min-length",
 			RefreshTokenSecret:   "test-refresh-secret-32-chars-long-min-length",
@@ -189,6 +192,9 @@ func SetupTusTestServer(t *testing.T) *TestServer {
 			Password: "",
 			DB:       0,
 			PoolSize: 10,
+		},
+		NATS: config.NATSConfig{
+			URL: env.NATSURL,
 		},
 		JWT: config.JWTConfig{
 			AccessTokenSecret:    "test-access-secret-32-chars-long-min-length",

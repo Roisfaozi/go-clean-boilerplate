@@ -25,8 +25,8 @@ This repository is a hybrid monorepo with a Go API backend as the operational co
 - Database access: `sqlx` (`github.com/jmoiron/sqlx`) with parameterized raw SQL and `otelsql` tracing.
 - Database driver in module dependencies: MySQL (`github.com/go-sql-driver/mysql`), plus pure-Go SQLite (`github.com/glebarez/go-sqlite`) for repository unit tests.
 - Authorization library: Casbin (backed by `pkg/casbinadapter` SQLX adapter).
-- Cache / session / worker backend: Redis.
-- Background jobs: Asynq.
+- Cache / session / realtime backend: Redis.
+- Background jobs: NATS JetStream + `gocron/v2`.
 - Upload protocol: TUS (`tusd`).
 - Observability: OpenTelemetry (`otelhttp` HTTP instrumentation, `otelsql` DB instrumentation, OTLP exporter) and Prometheus (`HTTPPrometheusMiddleware` + `pkg/telemetry/metrics.go`).
 - API documentation: Swagger (`swag`).

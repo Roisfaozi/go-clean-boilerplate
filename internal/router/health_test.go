@@ -11,6 +11,7 @@ import (
 	apiKeyMocks "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/api_key/test/mocks"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/jmoiron/sqlx"
+	"github.com/nats-io/nats.go"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -141,6 +142,99 @@ func TestGetStdHealthReady(t *testing.T) {
 		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 		assert.Contains(t, w.Body.String(), `"mysql":"DOWN"`)
 		assert.Contains(t, w.Body.String(), `"redis":"DOWN"`)
+	})
+
+	t.Run("200 when MySQL, Redis, and NATS are healthy", func(t *testing.T) {
+		sqlDB, mockDB, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
+		require.NoError(t, err)
+		defer func() { _ = sqlDB.Close() }()
+		mockDB.ExpectPing()
+
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer func() { _ = rdb.Close() }()
+
+		h := GetStdHealthReady(sqlx.NewDb(sqlDB, "mysql"), rdb, stubNATSHealth{connected: true})
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/health/ready", nil)
+		w := httptest.NewRecorder()
+		h(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Body.String(), `"nats":"UP"`)
+		require.NoError(t, mockDB.ExpectationsWereMet())
+	})
+
+	t.Run("503 when NATS is disconnected", func(t *testing.T) {
+		sqlDB, mockDB, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
+		require.NoError(t, err)
+		defer func() { _ = sqlDB.Close() }()
+		mockDB.ExpectPing()
+
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer func() { _ = rdb.Close() }()
+
+		h := GetStdHealthReady(sqlx.NewDb(sqlDB, "mysql"), rdb, stubNATSHealth{connected: false})
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/health/ready", nil)
+		w := httptest.NewRecorder()
+		h(w, req)
+
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+		assert.Contains(t, w.Body.String(), `"nats":"DOWN"`)
+		require.NoError(t, mockDB.ExpectationsWereMet())
+	})
+}
+
+type stubNATSHealth struct {
+	connected bool
+}
+
+func (s stubNATSHealth) IsConnected() bool {
+	return s.connected
+}
+
+func TestGetStdHealth_IncludesNATSWhenProvided(t *testing.T) {
+	h := GetStdHealth(nil, nil, stubNATSHealth{connected: false})
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	w := httptest.NewRecorder()
+	h(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"status":"DEGRADED"`)
+	assert.Contains(t, w.Body.String(), `"nats":"DOWN"`)
+}
+
+func TestHealth_TypedNilNATSConn(t *testing.T) {
+	var nilConn *nats.Conn
+
+	t.Run("GetStdHealthReady returns 503 with nats DOWN", func(t *testing.T) {
+		sqlDB, mockDB, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
+		require.NoError(t, err)
+		defer func() { _ = sqlDB.Close() }()
+		mockDB.ExpectPing()
+
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer func() { _ = rdb.Close() }()
+
+		h := GetStdHealthReady(sqlx.NewDb(sqlDB, "mysql"), rdb, nilConn)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/health/ready", nil)
+		w := httptest.NewRecorder()
+		require.NotPanics(t, func() { h(w, req) })
+
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+		assert.Contains(t, w.Body.String(), `"nats":"DOWN"`)
+		require.NoError(t, mockDB.ExpectationsWereMet())
+	})
+
+	t.Run("GetStdHealth returns 200 OK without panicking", func(t *testing.T) {
+		h := GetStdHealth(nil, nil, nilConn)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+		w := httptest.NewRecorder()
+		require.NotPanics(t, func() { h(w, req) })
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Body.String(), `"status":"OK"`)
 	})
 }
 

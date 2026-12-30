@@ -26,7 +26,6 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/tx"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/util"
 	"github.com/Roisfaozi/go-clean-boilerplate/tests/integration/setup"
-	"github.com/hibiken/asynq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -46,13 +45,13 @@ func TestUserLifecycle_FullFlow(t *testing.T) {
 
 	oRepo := orgRepo.NewOrganizationRepository(env.DB)
 	authz := authRepository.NewCasbinAdapter(env.Enforcer, "role:user", "global")
-	redisOpt := asynq.RedisClientOpt{Addr: env.RedisAddr}
-	taskDistributor := worker.NewRedisTaskDistributor(redisOpt)
+	taskDistributor := worker.NewNATSTaskDistributor(env.JetStream)
 
 	// Start worker to process audit logs
+	env.PurgeWorkerStreams(t)
 	cleanupHandler := handlers.NewCleanupTaskHandler(tokenRepo, userRepo, auditRepo, env.Logger)
 	workerCfg := worker.WorkerConfig{} // Minimal config
-	processor := worker.NewRedisTaskProcessor(redisOpt, env.Logger, cleanupHandler, nil, auditUC, auditRepo, workerCfg)
+	processor := worker.NewNATSTaskProcessor(env.JetStream, env.Logger, cleanupHandler, nil, auditUC, auditRepo, workerCfg)
 	env.StartWorker(processor)
 
 	authUC := authUseCase.NewAuthUsecase(5, 30*time.Minute, 3, jwtManager, tokenRepo, userRepo, oRepo, tm, env.Logger, nil, authz, taskDistributor, nil, make(map[string]sso.Provider), "http://localhost:3000")

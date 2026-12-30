@@ -19,32 +19,26 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/handlers"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
 	"github.com/Roisfaozi/go-clean-boilerplate/tests/integration/setup"
-	"github.com/hibiken/asynq"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
-// newSilentLogger creates a logger that discards all output
 func newSilentLogger() *logrus.Logger {
 	log := logrus.New()
 	log.SetOutput(io.Discard)
 	return log
 }
 
-// TestWorkerIntegration_EmailTask_EnqueueAndInspect validates email task enqueueing with real Redis
 func TestWorkerIntegration_EmailTask_EnqueueAndInspect(t *testing.T) {
 	env := setup.SetupIntegrationEnvironment(t)
 	defer env.Cleanup()
+	env.PurgeWorkerStreams(t)
 
-	redisOpt := asynq.RedisClientOpt{Addr: env.RedisAddr}
-	distributor := worker.NewRedisTaskDistributor(redisOpt)
+	distributor := worker.NewNATSTaskDistributor(env.JetStream)
+	inspector := worker.NewNATSInspector(env.JetStream)
 
-	inspector := asynq.NewInspector(redisOpt)
-	defer inspector.Close()
-
-	// Enqueue email task
 	payload := &tasks.SendEmailPayload{
 		To:      "integration-test@example.com",
 		Subject: "Integration Test - Email Enqueue",
@@ -52,17 +46,13 @@ func TestWorkerIntegration_EmailTask_EnqueueAndInspect(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	err := distributor.DistributeTaskSendEmail(ctx, payload, asynq.MaxRetry(3), asynq.Queue("default"))
+	err := distributor.DistributeTaskSendEmail(ctx, payload, tasks.MaxRetry(3), tasks.Queue("default"))
 	require.NoError(t, err)
 
-	// Allow time for task to appear in queue
-	time.Sleep(200 * time.Millisecond)
-
-	// Inspect the pending queue
-	pendingTasks, err := inspector.ListPendingTasks("default", asynq.Page(1), asynq.PageSize(10))
+	pendingTasks, err := inspector.ListPendingTasks(ctx, "default", 10)
 	require.NoError(t, err)
 
-	var foundTask *asynq.TaskInfo
+	var foundTask *worker.TaskInfo
 	for _, task := range pendingTasks {
 		if task.Type == tasks.TypeSendEmail {
 			foundTask = task
@@ -73,8 +63,7 @@ func TestWorkerIntegration_EmailTask_EnqueueAndInspect(t *testing.T) {
 	require.NotNil(t, foundTask, "SendEmail task not found in pending queue")
 
 	var actualPayload tasks.SendEmailPayload
-	err = json.Unmarshal(foundTask.Payload, &actualPayload)
-	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(foundTask.Payload, &actualPayload))
 	assert.Equal(t, payload.To, actualPayload.To)
 	assert.Equal(t, payload.Subject, actualPayload.Subject)
 	assert.Equal(t, payload.Body, actualPayload.Body)
@@ -84,38 +73,31 @@ func TestWorkerIntegration_EmailTask_EnqueueAndInspect(t *testing.T) {
 func TestWorkerIntegration_CleanupExpiredTokens(t *testing.T) {
 	env := setup.SetupIntegrationEnvironment(t)
 	defer env.Cleanup()
+	env.PurgeWorkerStreams(t)
 
-	redisOpt := asynq.RedisClientOpt{Addr: env.RedisAddr}
 	log := newSilentLogger()
-
 	authRepo := new(authMocks.MockTokenRepository)
 	userRepo := new(userMocks.MockUserRepository)
 	auditRepo := new(auditMocks.MockAuditRepository)
 
-	authRepo.On("DeleteExpiredResetTokens", mock.Anything).Return(nil).Once()
+	done := make(chan struct{})
+	authRepo.On("DeleteExpiredResetTokens", mock.Anything).Run(func(mock.Arguments) {
+		close(done)
+	}).Return(nil).Once()
 
 	cleanupHandler := handlers.NewCleanupTaskHandler(authRepo, userRepo, auditRepo, log)
+	processor := worker.NewNATSTaskProcessor(env.JetStream, log, cleanupHandler, nil, nil, nil, worker.WorkerConfig{})
+	require.NoError(t, processor.Start())
+	defer processor.Shutdown()
 
-	mux := asynq.NewServeMux()
-	mux.HandleFunc(tasks.TypeCleanupExpiredTokens, cleanupHandler.ProcessCleanupExpiredTokens)
+	distributor := worker.NewNATSTaskDistributor(env.JetStream)
+	require.NoError(t, distributor.EnqueueTask(context.Background(), tasks.NewTask(tasks.TypeCleanupExpiredTokens, nil), tasks.Queue("default")))
 
-	server := asynq.NewServer(redisOpt, asynq.Config{
-		Concurrency: 1,
-		Logger:      worker.NewAsynqLogger(log),
-	})
-
-	err := server.Start(mux)
-	require.NoError(t, err)
-	defer server.Shutdown()
-
-	client := asynq.NewClient(redisOpt)
-	defer client.Close()
-
-	task := asynq.NewTask(tasks.TypeCleanupExpiredTokens, nil)
-	_, err = client.Enqueue(task, asynq.Queue("default"))
-	require.NoError(t, err)
-
-	time.Sleep(2 * time.Second)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cleanup expired tokens task")
+	}
 
 	authRepo.AssertExpectations(t)
 }
@@ -123,40 +105,35 @@ func TestWorkerIntegration_CleanupExpiredTokens(t *testing.T) {
 func TestWorkerIntegration_CleanupSoftDeletedUsers(t *testing.T) {
 	env := setup.SetupIntegrationEnvironment(t)
 	defer env.Cleanup()
+	env.PurgeWorkerStreams(t)
 
-	redisOpt := asynq.RedisClientOpt{Addr: env.RedisAddr}
 	log := newSilentLogger()
-
 	authRepo := new(authMocks.MockTokenRepository)
 	userRepo := new(userMocks.MockUserRepository)
 	auditRepo := new(auditMocks.MockAuditRepository)
 
-	userRepo.On("HardDeleteSoftDeletedUsers", mock.Anything, 30).Return(nil).Once()
+	done := make(chan struct{})
+	userRepo.On("HardDeleteSoftDeletedUsers", mock.Anything, 30).Run(func(mock.Arguments) {
+		close(done)
+	}).Return(nil).Once()
 
 	cleanupHandler := handlers.NewCleanupTaskHandler(authRepo, userRepo, auditRepo, log)
-
-	mux := asynq.NewServeMux()
-	mux.HandleFunc(tasks.TypeCleanupSoftDeletedEntities, cleanupHandler.ProcessCleanupSoftDeletedEntities)
-
-	server := asynq.NewServer(redisOpt, asynq.Config{
-		Concurrency: 1,
-		Logger:      worker.NewAsynqLogger(log),
-	})
-
-	err := server.Start(mux)
-	require.NoError(t, err)
-	defer server.Shutdown()
-
-	client := asynq.NewClient(redisOpt)
-	defer client.Close()
+	processor := worker.NewNATSTaskProcessor(env.JetStream, log, cleanupHandler, nil, nil, nil, worker.WorkerConfig{})
+	require.NoError(t, processor.Start())
+	defer processor.Shutdown()
 
 	payload := tasks.CleanupSoftDeletedEntitiesPayload{RetentionDays: 30}
-	jsonPayload, _ := json.Marshal(payload)
-	task := asynq.NewTask(tasks.TypeCleanupSoftDeletedEntities, jsonPayload)
-	_, err = client.Enqueue(task, asynq.Queue("default"))
+	jsonPayload, err := json.Marshal(payload)
 	require.NoError(t, err)
 
-	time.Sleep(2 * time.Second)
+	distributor := worker.NewNATSTaskDistributor(env.JetStream)
+	require.NoError(t, distributor.EnqueueTask(context.Background(), tasks.NewTask(tasks.TypeCleanupSoftDeletedEntities, jsonPayload), tasks.Queue("default")))
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cleanup soft-deleted users task")
+	}
 
 	userRepo.AssertExpectations(t)
 }
@@ -164,43 +141,38 @@ func TestWorkerIntegration_CleanupSoftDeletedUsers(t *testing.T) {
 func TestWorkerIntegration_PruneAuditLogs(t *testing.T) {
 	env := setup.SetupIntegrationEnvironment(t)
 	defer env.Cleanup()
+	env.PurgeWorkerStreams(t)
 
-	redisOpt := asynq.RedisClientOpt{Addr: env.RedisAddr}
 	log := newSilentLogger()
-
 	authRepo := new(authMocks.MockTokenRepository)
 	userRepo := new(userMocks.MockUserRepository)
 	auditRepo := new(auditMocks.MockAuditRepository)
 
+	done := make(chan struct{})
 	auditRepo.On("DeleteLogsOlderThan", mock.Anything, mock.MatchedBy(func(cutoff int64) bool {
 		expected := time.Now().AddDate(0, 0, -180).UnixMilli()
 		return cutoff >= expected-10000 && cutoff <= expected+10000
-	})).Return(nil).Once()
+	})).Run(func(mock.Arguments) {
+		close(done)
+	}).Return(nil).Once()
 
 	cleanupHandler := handlers.NewCleanupTaskHandler(authRepo, userRepo, auditRepo, log)
-
-	mux := asynq.NewServeMux()
-	mux.HandleFunc(tasks.TypePruneAuditLogs, cleanupHandler.ProcessPruneAuditLogs)
-
-	server := asynq.NewServer(redisOpt, asynq.Config{
-		Concurrency: 1,
-		Logger:      worker.NewAsynqLogger(log),
-	})
-
-	err := server.Start(mux)
-	require.NoError(t, err)
-	defer server.Shutdown()
-
-	client := asynq.NewClient(redisOpt)
-	defer client.Close()
+	processor := worker.NewNATSTaskProcessor(env.JetStream, log, cleanupHandler, nil, nil, nil, worker.WorkerConfig{})
+	require.NoError(t, processor.Start())
+	defer processor.Shutdown()
 
 	payload := tasks.PruneAuditLogsPayload{RetentionDays: 180}
-	jsonPayload, _ := json.Marshal(payload)
-	task := asynq.NewTask(tasks.TypePruneAuditLogs, jsonPayload)
-	_, err = client.Enqueue(task, asynq.Queue("default"))
+	jsonPayload, err := json.Marshal(payload)
 	require.NoError(t, err)
 
-	time.Sleep(2 * time.Second)
+	distributor := worker.NewNATSTaskDistributor(env.JetStream)
+	require.NoError(t, distributor.EnqueueTask(context.Background(), tasks.NewTask(tasks.TypePruneAuditLogs, jsonPayload), tasks.Queue("default")))
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for prune audit logs task")
+	}
 
 	auditRepo.AssertExpectations(t)
 }
@@ -208,199 +180,122 @@ func TestWorkerIntegration_PruneAuditLogs(t *testing.T) {
 func TestWorkerIntegration_TaskRetry_OnTransientFailure(t *testing.T) {
 	env := setup.SetupIntegrationEnvironment(t)
 	defer env.Cleanup()
+	env.PurgeWorkerStreams(t)
 
-	redisOpt := asynq.RedisClientOpt{Addr: env.RedisAddr}
 	log := newSilentLogger()
-
-	// Track call count atomically
 	var callCount int32
 
-	// Create a custom handler that fails first, succeeds on second
-	mux := asynq.NewServeMux()
-	mux.HandleFunc("test:retry", func(ctx context.Context, task *asynq.Task) error {
-		count := atomic.AddInt32(&callCount, 1)
-		if count <= 1 {
+	processor := worker.NewNATSTaskProcessor(env.JetStream, log, nil, nil, nil, nil, worker.WorkerConfig{})
+	processor.SetRetryDelayFunc(func(int, error, *tasks.Task) time.Duration {
+		return 200 * time.Millisecond
+	})
+	processor.RegisterHandler("test:retry", func(ctx context.Context, task *tasks.Task) error {
+		if atomic.AddInt32(&callCount, 1) <= 1 {
 			return errors.New("transient error - will retry")
 		}
-		return nil // Success on 2nd attempt
+		return nil
 	})
 
-	server := asynq.NewServer(redisOpt, asynq.Config{
-		Concurrency: 1,
-		Logger:      worker.NewAsynqLogger(log),
-		RetryDelayFunc: func(n int, e error, t *asynq.Task) time.Duration {
-			return 500 * time.Millisecond // Short but reasonable retries for testing
-		},
-	})
+	require.NoError(t, processor.Start())
+	defer processor.Shutdown()
 
-	err := server.Start(mux)
-	require.NoError(t, err)
-	defer server.Shutdown()
+	distributor := worker.NewNATSTaskDistributor(env.JetStream)
+	require.NoError(t, distributor.EnqueueTask(context.Background(), tasks.NewTask("test:retry", nil), tasks.MaxRetry(5), tasks.Queue("default")))
 
-	// Enqueue task with 5 retries (generous to allow retries)
-	client := asynq.NewClient(redisOpt)
-	defer client.Close()
-
-	task := asynq.NewTask("test:retry", nil)
-	_, err = client.Enqueue(task, asynq.MaxRetry(5), asynq.Queue("default"))
-	require.NoError(t, err)
-
-	// Wait for retries to complete (generous timeout)
-	time.Sleep(10 * time.Second)
-
-	// Verify handler was called at least 2 times (1 fail + 1 success)
-	finalCount := atomic.LoadInt32(&callCount)
-	assert.GreaterOrEqual(t, finalCount, int32(2), "Handler should be called at least 2 times (1 fail + 1 success)")
+	require.Eventually(t, func() bool {
+		return atomic.LoadInt32(&callCount) >= 2
+	}, 5*time.Second, 50*time.Millisecond, "Handler should be called at least 2 times (1 fail + 1 success)")
 }
 
-// TestWorkerIntegration_TaskFailure_DeadLetterQueue validates failed tasks go to dead queue
 func TestWorkerIntegration_TaskFailure_DeadLetterQueue(t *testing.T) {
 	env := setup.SetupIntegrationEnvironment(t)
 	defer env.Cleanup()
+	env.PurgeWorkerStreams(t)
 
-	redisOpt := asynq.RedisClientOpt{Addr: env.RedisAddr}
 	log := newSilentLogger()
-
-	// Track call count
 	var callCount int32
 
-	// Create a handler that always fails
-	mux := asynq.NewServeMux()
-	mux.HandleFunc("test:always-fail", func(ctx context.Context, task *asynq.Task) error {
+	processor := worker.NewNATSTaskProcessor(env.JetStream, log, nil, nil, nil, nil, worker.WorkerConfig{})
+	processor.SetRetryDelayFunc(func(int, error, *tasks.Task) time.Duration {
+		return 200 * time.Millisecond
+	})
+	processor.RegisterHandler("test:always-fail", func(ctx context.Context, task *tasks.Task) error {
 		atomic.AddInt32(&callCount, 1)
 		return errors.New("permanent failure - cannot process")
 	})
 
-	server := asynq.NewServer(redisOpt, asynq.Config{
-		Concurrency: 1,
-		Logger:      worker.NewAsynqLogger(log),
-		RetryDelayFunc: func(n int, e error, t *asynq.Task) time.Duration {
-			return 500 * time.Millisecond // Short but reasonable
-		},
-	})
+	require.NoError(t, processor.Start())
+	defer processor.Shutdown()
 
-	err := server.Start(mux)
-	require.NoError(t, err)
-	defer server.Shutdown()
+	distributor := worker.NewNATSTaskDistributor(env.JetStream)
+	require.NoError(t, distributor.EnqueueTask(context.Background(), tasks.NewTask("test:always-fail", []byte(`{"test":"data"}`)), tasks.MaxRetry(1), tasks.Queue("default")))
 
-	// Enqueue task with only 1 retry (2 attempts total: first + 1 retry)
-	client := asynq.NewClient(redisOpt)
-	defer client.Close()
-
-	task := asynq.NewTask("test:always-fail", []byte(`{"test":"data"}`))
-	_, err = client.Enqueue(task, asynq.MaxRetry(1), asynq.Queue("default"))
-	require.NoError(t, err)
-
-	// Wait for retries to exhaust (generous timeout for retry scheduling)
-	time.Sleep(10 * time.Second)
-
-	// Handler should have been called at least 2 times (1 initial + 1 retry)
-	finalCount := atomic.LoadInt32(&callCount)
-	assert.GreaterOrEqual(t, finalCount, int32(2), "Handler should be called at least 2 times (initial + 1 retry)")
-
-	// Verify task is in archived (dead) queue
-	inspector := asynq.NewInspector(redisOpt)
-	defer inspector.Close()
-
-	// Poll for archived task with timeout
-	var foundArchived *asynq.TaskInfo
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		archivedTasks, err := inspector.ListArchivedTasks("default", asynq.Page(1), asynq.PageSize(10))
-		if err == nil {
-			for _, at := range archivedTasks {
-				if at.Type == "test:always-fail" {
-					foundArchived = at
-					break
-				}
+	inspector := worker.NewNATSInspector(env.JetStream)
+	var foundArchived *worker.TaskInfo
+	require.Eventually(t, func() bool {
+		archivedTasks, err := inspector.ListArchivedTasks(context.Background(), "default", 10)
+		if err != nil {
+			return false
+		}
+		for _, at := range archivedTasks {
+			if at.Type == "test:always-fail" {
+				foundArchived = at
+				return true
 			}
 		}
-		if foundArchived != nil {
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
+		return false
+	}, 5*time.Second, 50*time.Millisecond)
 
-	if foundArchived != nil {
-		assert.Equal(t, "test:always-fail", foundArchived.Type)
-		assert.Contains(t, foundArchived.LastErr, "permanent failure")
-	} else {
-		// Task might still be in retry queue - verify it was at least processed
-		assert.GreaterOrEqual(t, finalCount, int32(2), "Task was processed multiple times")
-		t.Log("Task not yet in archived queue (may still be in retry), but handler was called multiple times confirming retry behavior")
-	}
+	assert.Equal(t, int32(2), atomic.LoadInt32(&callCount), "Handler should be called exactly 2 times (initial + 1 retry)")
+	require.NotNil(t, foundArchived)
+	assert.Equal(t, "test:always-fail", foundArchived.Type)
+	assert.Contains(t, foundArchived.LastErr, "permanent failure")
 }
 
-// TestWorkerIntegration_SchedulerRegistration validates scheduled tasks are registered correctly
 func TestWorkerIntegration_SchedulerRegistration(t *testing.T) {
 	env := setup.SetupIntegrationEnvironment(t)
 	defer env.Cleanup()
+	env.PurgeWorkerStreams(t)
 
-	redisOpt := asynq.RedisClientOpt{Addr: env.RedisAddr}
 	log := newSilentLogger()
-
-	scheduler := worker.NewScheduler(redisOpt, log)
-
-	// Register scheduled tasks - should not panic or error
+	scheduler := worker.NewScheduler(worker.NewNATSTaskDistributor(env.JetStream), log)
 	scheduler.RegisterScheduledTasks()
 
-	// The scheduler should be initialized without errors
-	// We can't easily inspect the registered tasks without starting the scheduler,
-	// but confirming no panic/error is a valid integration check
-	t.Log("Scheduled tasks registered successfully without errors")
-
-	// Start scheduler in a goroutine to verify it runs
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- scheduler.Start()
 	}()
 
-	// Let it run briefly
-	time.Sleep(500 * time.Millisecond)
-
-	// Shutdown gracefully
+	time.Sleep(300 * time.Millisecond)
 	scheduler.Shutdown()
 
-	// Verify no fatal errors during brief run
 	select {
 	case err := <-errCh:
-		// Scheduler returns nil on normal shutdown
-		if err != nil {
-			t.Logf("Scheduler returned: %v (expected during shutdown)", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Log("Scheduler shutdown completed")
+		assert.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduler did not shut down cleanly")
 	}
 }
 
-// TestWorkerIntegration_MultipleTaskEnqueue validates multiple tasks enqueued concurrently
 func TestWorkerIntegration_MultipleTaskEnqueue(t *testing.T) {
 	env := setup.SetupIntegrationEnvironment(t)
 	defer env.Cleanup()
+	env.PurgeWorkerStreams(t)
 
-	redisOpt := asynq.RedisClientOpt{Addr: env.RedisAddr}
-	distributor := worker.NewRedisTaskDistributor(redisOpt)
-
+	distributor := worker.NewNATSTaskDistributor(env.JetStream)
 	ctx := context.Background()
 
-	// Enqueue 5 email tasks
 	for i := 0; i < 5; i++ {
 		payload := &tasks.SendEmailPayload{
 			To:      "batch-test@example.com",
 			Subject: "Batch Test",
 			Body:    "Body",
 		}
-		err := distributor.DistributeTaskSendEmail(ctx, payload, asynq.Queue("default"))
-		require.NoError(t, err)
+		require.NoError(t, distributor.DistributeTaskSendEmail(ctx, payload, tasks.Queue("default")))
 	}
 
-	time.Sleep(200 * time.Millisecond)
-
-	// Inspect queue
-	inspector := asynq.NewInspector(redisOpt)
-	defer inspector.Close()
-
-	pendingTasks, err := inspector.ListPendingTasks("default", asynq.Page(1), asynq.PageSize(20))
+	inspector := worker.NewNATSInspector(env.JetStream)
+	pendingTasks, err := inspector.ListPendingTasks(ctx, "default", 20)
 	require.NoError(t, err)
 
 	emailTaskCount := 0
@@ -413,21 +308,17 @@ func TestWorkerIntegration_MultipleTaskEnqueue(t *testing.T) {
 	assert.Equal(t, 5, emailTaskCount, "Should have 5 email tasks in pending queue")
 }
 
-// TestWorkerIntegration_ProcessorStartShutdown validates processor lifecycle
 func TestWorkerIntegration_ProcessorStartShutdown(t *testing.T) {
 	env := setup.SetupIntegrationEnvironment(t)
 	defer env.Cleanup()
+	env.PurgeWorkerStreams(t)
 
-	redisOpt := asynq.RedisClientOpt{Addr: env.RedisAddr}
 	log := newSilentLogger()
-
-	// Create mock repositories
 	authRepo := new(authMocks.MockTokenRepository)
 	userRepo := new(userMocks.MockUserRepository)
 	auditRepo := new(auditMocks.MockAuditRepository)
 
 	cleanupHandler := handlers.NewCleanupTaskHandler(authRepo, userRepo, auditRepo, log)
-
 	cfg := worker.WorkerConfig{
 		SMTP: worker.SMTPConfig{
 			Host:       "localhost",
@@ -439,28 +330,8 @@ func TestWorkerIntegration_ProcessorStartShutdown(t *testing.T) {
 		},
 	}
 
-	// Create processor using the project's factory function
-	processor := worker.NewRedisTaskProcessor(redisOpt, log, cleanupHandler, nil, nil, auditRepo, cfg)
-
-	// Start in goroutine
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- processor.Start()
-	}()
-
-	// Let it run briefly
-	time.Sleep(500 * time.Millisecond)
-
-	// Shutdown gracefully
+	processor := worker.NewNATSTaskProcessor(env.JetStream, log, cleanupHandler, nil, nil, auditRepo, cfg)
+	require.NoError(t, processor.Start())
+	time.Sleep(150 * time.Millisecond)
 	processor.Shutdown()
-
-	// Verify no fatal errors during startup
-	select {
-	case err := <-errCh:
-		if err != nil {
-			t.Logf("Processor returned: %v (expected during shutdown)", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Log("Processor shutdown completed")
-	}
 }

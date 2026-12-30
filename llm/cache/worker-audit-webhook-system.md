@@ -4,7 +4,7 @@
 
 Durable map for async side-effect behavior:
 
-- Asynq distributor and processor lifecycle
+- NATS JetStream distributor, processor, and `gocron/v2` scheduler lifecycle
 - scheduled cleanup jobs
 - audit export/outbox processing
 - webhook dispatch
@@ -28,7 +28,7 @@ Use before changing `internal/worker`, audit/webhook side effects, cleanup jobs,
 
 `internal/config/app.go` wires:
 
-- Redis Asynq client options
+- NATS JetStream connection, topology (`WORKER_JOBS`, `WORKER_DLQ`, `WORKER_UNIQUE`), and task distributor
 - task distributor
 - cleanup handler
 - webhook handler
@@ -96,7 +96,7 @@ Read with:
 - worker starts only when app startup reaches processor start path.
 - scheduler shutdown must pair with processor shutdown.
 - SMTP config is injected through app wiring, not handler globals.
-- tests may pass at handler level but fail integration due Redis/Asynq config.
+- tests may pass at handler level but fail integration due NATS JetStream or Redis config.
 
 ## Change checklist
 

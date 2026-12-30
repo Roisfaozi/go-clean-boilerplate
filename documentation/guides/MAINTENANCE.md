@@ -1,6 +1,6 @@
 # Maintenance Guide (Cleanup Jobs & Scheduler)
 
-This project includes an automated maintenance system built on top of the **Asynq Scheduler**. It ensures the database remains clean and performant by pruning stale data automatically.
+This project includes an automated maintenance system built on top of **`gocron/v2` and NATS JetStream**. It ensures the database remains clean and performant by pruning stale data automatically.
 
 ## Scheduled Tasks
 
@@ -14,7 +14,7 @@ This project includes an automated maintenance system built on top of the **Asyn
 
 1.  **Repository Layer**: Implements specific cleanup queries (e.g., `DeleteExpiredResetTokens`).
 2.  **Worker Handler**: `CleanupTaskHandler` coordinates the repository calls.
-3.  **Scheduler**: `internal/worker/scheduler.go` defines the Cron schedules and enqueues tasks into Redis.
+3.  **Scheduler**: `internal/worker/scheduler.go` defines the Cron schedules (`gocron/v2`) and enqueues tasks into NATS JetStream with KV-backed unique deduplication.
 4.  **Processor**: The background worker picks up tasks from the queue and executes them.
 
 ## Configuration
@@ -35,7 +35,7 @@ INFO Starting cleanup of expired reset tokens
 INFO Completed cleanup of expired reset tokens
 ```
 
-For advanced monitoring, you can use the `asynqmon` tool to view the state of the maintenance queues.
+For advanced monitoring, you can use the NATS CLI (`nats stream info WORKER_JOBS`, `nats stream info WORKER_DLQ`), the NATS monitoring endpoint (`:8222`), or `worker.NewNATSInspector`.
 
 ## Configuration Loading Rules (Viper)
 

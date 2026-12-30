@@ -22,7 +22,7 @@
 - validator
 - `sqlx` database connection (`*sqlx.DB` via `NewSQLXDatabase` in `internal/config/sqlx.go` with `otelsql` instrumentation)
 - Redis client
-- Asynq task distributor and processor
+- NATS JetStream task distributor and processor (plus `gocron/v2` scheduler)
 - `sqlx` transaction manager (`tx.NewSQLXTransactionManager`)
 - JWT manager
 - WebSocket presence and ticket managers
@@ -95,7 +95,7 @@ Examples of wired dependencies:
 
 ## Async and realtime boundaries
 
-- Workers use Asynq and Redis, wired in `internal/config/app.go` and implemented under `internal/worker`.
+- Workers use NATS JetStream and `gocron/v2`, wired in `internal/config/app.go` and implemented under `internal/worker`. Redis remains used for auth sessions, caching, rate limiting, idempotency, Casbin watcher, WebSocket, and handler deduplication.
 - SSE manager is created in `internal/config/app.go` and exposed through `/api/v1/events`.
 - WebSocket manager, ticket manager, and presence manager are created in `internal/config/app.go`; the route is `/api/v1/ws`.
 

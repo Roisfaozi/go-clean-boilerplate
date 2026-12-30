@@ -78,7 +78,7 @@ These files define startup, dependency wiring, route strata, middleware layering
 - `internal/config/` — app wiring, config, DB, Redis, Casbin, storage.
 - `internal/modules/*` — business modules using repository/usecase/controller boundaries.
 - `internal/middleware/` — auth, tenant, API key, Casbin, rate-limit, logging, recovery, metrics.
-- `internal/worker/` — Asynq distributor, processor, scheduler, task handlers.
+- `internal/worker/` — NATS JetStream distributor, processor, inspector, `gocron/v2` scheduler, task handlers.
 - `pkg/` — shared infra/helpers such as JWT, SSE, WS, TUS, storage, tx, query builder.
 - `db/migrations/` — SQL schema migrations.
 - `db/seeds/` — seed scripts.

@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
-	"github.com/hibiken/asynq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -51,9 +50,13 @@ func TestScheduledTaskSpecs_UniqueDeduplication(t *testing.T) {
 		assert.Equal(t, spec.taskType, task.Type())
 
 		opts := spec.options()
-		require.Len(t, opts, 1, "task %s must specify asynq.Unique option", spec.taskType)
-		assert.Equal(t, asynq.UniqueOpt, opts[0].Type())
+		require.Len(t, opts, 1, "task %s must specify tasks.Unique option", spec.taskType)
+		assert.Equal(t, tasks.UniqueOpt, opts[0].Type())
 		assert.Equal(t, exp.uniqueTTL, opts[0].Value())
+
+		jobDef, err := parseJobDefinition(spec.cronspec)
+		require.NoError(t, err)
+		assert.NotNil(t, jobDef)
 	}
 
 	assert.Len(t, seen, len(expected))

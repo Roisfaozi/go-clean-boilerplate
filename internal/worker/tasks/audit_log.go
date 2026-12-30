@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	auditModel "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/model"
-	"github.com/hibiken/asynq"
 )
 
 const (
@@ -14,24 +13,24 @@ const (
 	TypeAuditLogExport  = "audit_log:export"
 )
 
-func NewAuditOutboxSyncTask() *asynq.Task {
-	return asynq.NewTask(TypeAuditOutboxSync, nil)
+func NewAuditOutboxSyncTask() *Task {
+	return NewTask(TypeAuditOutboxSync, nil)
 }
 
-func NewAuditLogCreateTask(payload auditModel.CreateAuditLogRequest) (*asynq.Task, error) {
+func NewAuditLogCreateTask(payload auditModel.CreateAuditLogRequest) (*Task, error) {
 	jsonPayload, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal audit log payload: %w", err)
 	}
 
-	return asynq.NewTask(TypeAuditLogCreate, jsonPayload), nil
+	return NewTask(TypeAuditLogCreate, jsonPayload), nil
 }
 
-func NewAuditLogExportTask(payload auditModel.AuditLogExportPayload) (*asynq.Task, error) {
+func NewAuditLogExportTask(payload auditModel.AuditLogExportPayload) (*Task, error) {
 	jsonPayload, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal audit log export payload: %w", err)
 	}
 
-	return asynq.NewTask(TypeAuditLogExport, jsonPayload), nil
+	return NewTask(TypeAuditLogExport, jsonPayload), nil
 }
