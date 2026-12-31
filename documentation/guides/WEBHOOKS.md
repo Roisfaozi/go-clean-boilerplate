@@ -7,7 +7,7 @@ NexusOS Admin provides an outbound webhook system that allows you to notify exte
 The webhook system is designed for reliability and high performance:
 
 1.  **Event Trigger**: A business action (e.g., user registration) occurs.
-2.  **Task Enqueue**: The system identifies all active webhooks subscribed to that event and enqueues tasks in **Redis** via `asynq`.
+2.  **Task Enqueue**: The system identifies all active webhooks subscribed to that event and enqueues tasks in **NATS JetStream**.
 3.  **Background Processing**: Dedicated workers pick up the tasks and execute the HTTP POST requests.
 4.  **Logging**: Every attempt (success or failure) is logged in the `webhook_logs` table for auditing and debugging.
 

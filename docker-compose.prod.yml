@@ -34,6 +34,7 @@ services:
       - MYSQL_MAX_LIFE_TIME_CONNECTION=${MYSQL_MAX_LIFE_TIME_CONNECTION:-300}
       - REDIS_ADDR=redis_prod:6379
       - REDIS_PASSWORD=${REDIS_PASSWORD}
+      - NATS_URL=nats://nats_prod:4222
       - JWT_ACCESS_SECRET=${JWT_ACCESS_SECRET}
       - JWT_REFRESH_SECRET=${JWT_REFRESH_SECRET}
       - SUPERADMIN_PASSWORD=${SUPERADMIN_PASSWORD}
@@ -77,6 +78,7 @@ services:
       - MYSQL_MAX_LIFE_TIME_CONNECTION=${MYSQL_MAX_LIFE_TIME_CONNECTION:-300}
       - REDIS_ADDR=redis_prod:6379
       - REDIS_PASSWORD=${REDIS_PASSWORD}
+      - NATS_URL=nats://nats_prod:4222
       - JWT_ACCESS_SECRET=${JWT_ACCESS_SECRET}
       - JWT_REFRESH_SECRET=${JWT_REFRESH_SECRET}
       - SUPERADMIN_PASSWORD=${SUPERADMIN_PASSWORD}
@@ -121,9 +123,24 @@ services:
     networks:
       - app_network
 
+  nats_prod:
+    image: nats:2.11-alpine
+    container_name: nats_prod
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - nats_data_prod:/data
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8222/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app_network
+
 networks:
   app_network:
     driver: bridge
 
 volumes:
   mysql_data_prod:
+  nats_data_prod:

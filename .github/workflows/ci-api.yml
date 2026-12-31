@@ -64,7 +64,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: true
 
       - name: Run Convention Guards
@@ -73,8 +73,8 @@ jobs:
       - name: Run Linter
         uses: golangci/golangci-lint-action@v9.2.0
         with:
-          # Pinned to a deterministic Go 1.26-built release; never mutate files in CI.
-          version: v2.12.2
+          # Pinned to a deterministic Go 1.27-built release; never mutate files in CI.
+          version: v2.15.0
           args: --timeout=5m
 
   test-unit:
@@ -88,7 +88,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: true
 
       - name: Install dependencies
@@ -117,7 +117,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: true
 
       - name: Install dependencies
@@ -139,7 +139,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: true
 
       - name: Install dependencies
@@ -162,7 +162,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: true
 
       - name: Install dependencies
@@ -185,7 +185,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: true
 
       - name: Install dependencies
@@ -205,7 +205,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.26.0"
+          go-version: "1.27.5"
           cache: true
 
       - name: Dry Run Build

@@ -8,11 +8,11 @@ import (
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/entity"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/model"
+	workerTasks "github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/database"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/querybuilder"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/tx"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/ws"
-	"github.com/hibiken/asynq"
 	"github.com/sirupsen/logrus"
 )
 
@@ -21,7 +21,7 @@ var (
 )
 
 type TaskDistributor interface {
-	DistributeTaskAuditLogExport(ctx context.Context, payload model.AuditLogExportPayload, opts ...asynq.Option) error
+	DistributeTaskAuditLogExport(ctx context.Context, payload model.AuditLogExportPayload, opts ...workerTasks.Option) error
 }
 
 type auditUseCase struct {

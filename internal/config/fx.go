@@ -13,7 +13,7 @@ import (
 )
 
 // InfraFxModule provides shared infrastructure singletons: logger, validator, tracer,
-// SQL DB, Redis, transaction manager, JWT, storage, Casbin enforcer, realtime managers,
+// SQL DB, Redis, NATS JetStream, transaction manager, JWT, storage, Casbin enforcer, realtime managers,
 // SSO providers, and task distributor, plus circuit breaker and Prometheus collector registration.
 var InfraFxModule = fx.Module("infra",
 	fx.Provide(
@@ -22,7 +22,8 @@ var InfraFxModule = fx.Module("infra",
 		provideTracerShutdown,
 		NewSQLXDatabase,
 		NewRedisConfig,
-		provideAsynqRedisOpt,
+		NewNATSConnection,
+		provideJetStream,
 		provideTaskDistributor,
 		provideTransactionManager,
 		provideJWTManager,
@@ -102,6 +103,7 @@ type lifecycleHooks struct {
 	StartWS          func()
 	StopWS           func()
 	StopSSE          func()
+	CloseNATS        func() error
 	CloseRedis       func() error
 	CloseDB          func() error
 	ShutdownTracer   func(context.Context) error
@@ -109,7 +111,7 @@ type lifecycleHooks struct {
 
 // registerLifecycleHooks appends Fx hooks in startup order (FIFO) so that Fx
 // executes OnStop hooks in strict reverse (LIFO) shutdown order:
-// HTTP -> Scheduler -> Worker Processor -> Broadcaster/Pruner -> WS Manager -> SSE Manager -> Redis -> SQL DB -> Tracer.
+// HTTP -> Scheduler -> Worker Processor -> Broadcaster/Pruner -> WS Manager -> SSE Manager -> NATS -> Redis -> SQL DB -> Tracer.
 func registerLifecycleHooks(lc fx.Lifecycle, hooks lifecycleHooks) {
 	// 1. Tracer provider (stops LAST)
 	lc.Append(fx.Hook{
@@ -134,6 +136,14 @@ func registerLifecycleHooks(lc fx.Lifecycle, hooks lifecycleHooks) {
 		OnStop: func(ctx context.Context) error {
 			if hooks.CloseRedis != nil {
 				return hooks.CloseRedis()
+			}
+			return nil
+		},
+	})
+	lc.Append(fx.Hook{
+		OnStop: func(ctx context.Context) error {
+			if hooks.CloseNATS != nil {
+				return hooks.CloseNATS()
 			}
 			return nil
 		},
@@ -385,6 +395,18 @@ func registerAppLifecycleWithListener(
 				return
 			}
 			app.stopSSEManager()
+		},
+		CloseNATS: func() error {
+			if app == nil || app.NATS == nil {
+				return nil
+			}
+			logInfo("Draining and closing NATS connection...")
+			drainErr := app.NATS.Drain()
+			if drainErr != nil {
+				logErrorf("Failed to drain NATS connection: %v", drainErr)
+			}
+			app.NATS.Close()
+			return drainErr
 		},
 		CloseRedis: func() error {
 			if app == nil || app.Redis == nil {

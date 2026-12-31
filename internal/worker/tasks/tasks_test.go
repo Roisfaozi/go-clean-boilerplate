@@ -3,6 +3,7 @@ package tasks_test
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
 	"github.com/stretchr/testify/assert"
@@ -102,4 +103,28 @@ func TestPruneAuditLogsPayload(t *testing.T) {
 	err = json.Unmarshal(data, &decoded)
 	assert.NoError(t, err)
 	assert.Equal(t, payload.RetentionDays, decoded.RetentionDays)
+}
+
+func TestResolveOptions(t *testing.T) {
+	t.Run("uses defaults when no options provided", func(t *testing.T) {
+		opts := tasks.ResolveOptions()
+		assert.Equal(t, tasks.DefaultQueue, opts.Queue)
+		assert.Equal(t, tasks.DefaultMaxRetry, opts.MaxRetry)
+		assert.Zero(t, opts.UniqueTTL)
+		assert.Empty(t, opts.TaskID)
+	})
+
+	t.Run("applies provided options", func(t *testing.T) {
+		opts := tasks.ResolveOptions(
+			nil,
+			tasks.Queue("critical"),
+			tasks.MaxRetry(3),
+			tasks.Unique(5*time.Minute),
+			tasks.TaskID("job-1"),
+		)
+		assert.Equal(t, "critical", opts.Queue)
+		assert.Equal(t, 3, opts.MaxRetry)
+		assert.Equal(t, 5*time.Minute, opts.UniqueTTL)
+		assert.Equal(t, "job-1", opts.TaskID)
+	})
 }

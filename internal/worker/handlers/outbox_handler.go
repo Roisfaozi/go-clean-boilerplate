@@ -7,8 +7,8 @@ import (
 
 	auditEntity "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/entity"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/audit/usecase"
+	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/telemetry"
-	"github.com/hibiken/asynq"
 	"github.com/sirupsen/logrus"
 )
 
@@ -25,7 +25,7 @@ func NewOutboxTaskHandler(repo usecase.AuditRepository, log *logrus.Logger) *Out
 }
 
 // ProcessAuditOutbox is a background task that periodically flushes the outbox to the main audit log table
-func (h *OutboxTaskHandler) ProcessAuditOutbox(ctx context.Context, t *asynq.Task) error {
+func (h *OutboxTaskHandler) ProcessAuditOutbox(ctx context.Context, t *tasks.Task) error {
 	h.log.Info("Starting audit outbox synchronization...")
 
 	// Batch size could be configurable

@@ -32,7 +32,7 @@ Stdlib `net/http` API (`http.ServeMux`)
        ├─ delivery layer         HTTP controllers (`internal/delivery/http_handler.go` + module handlers)
        ├─ usecase layer          business orchestration
        ├─ repository layer       `sqlx` (parameterized SQL) / Redis persistence
-       ├─ infrastructure layer   JWT, storage, TUS, SSE, WS, SSO, Asynq, telemetry
+       ├─ infrastructure layer   JWT, storage, TUS, SSE, WS, SSO, NATS JetStream, telemetry
        └─ worker layer           async cleanup, audit sync, webhook dispatch, scheduled jobs
 ```
 
@@ -295,7 +295,7 @@ Shared low-level building blocks used by modules and app wiring.
 
 **Scope:**
 
-- Asynq task distribution
+- NATS JetStream task distribution
 - task processing
 - scheduled cleanup jobs
 - webhook delivery

@@ -7,28 +7,21 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
-	"time"
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
 	"github.com/Roisfaozi/go-clean-boilerplate/tests/integration/setup"
-	"github.com/hibiken/asynq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestScenario_WorkerIntegration_SendEmail(t *testing.T) {
-
 	env := setup.SetupIntegrationEnvironment(t)
 	defer env.Cleanup()
+	env.PurgeWorkerStreams(t)
 
-	redisOpt := asynq.RedisClientOpt{
-		Addr: env.RedisAddr,
-	}
-	distributor := worker.NewRedisTaskDistributor(redisOpt)
-
-	inspector := asynq.NewInspector(redisOpt)
-	defer inspector.Close()
+	distributor := worker.NewNATSTaskDistributor(env.JetStream)
+	inspector := worker.NewNATSInspector(env.JetStream)
 
 	payload := &tasks.SendEmailPayload{
 		To:      "test@example.com",
@@ -37,15 +30,13 @@ func TestScenario_WorkerIntegration_SendEmail(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	err := distributor.DistributeTaskSendEmail(ctx, payload, asynq.MaxRetry(2))
+	err := distributor.DistributeTaskSendEmail(ctx, payload, tasks.MaxRetry(2))
 	require.NoError(t, err)
 
-	time.Sleep(100 * time.Millisecond)
-
-	pendingTasks, err := inspector.ListPendingTasks("default", asynq.Page(1), asynq.PageSize(10))
+	pendingTasks, err := inspector.ListPendingTasks(ctx, "default", 10)
 	require.NoError(t, err)
 
-	var foundTask *asynq.TaskInfo
+	var foundTask *worker.TaskInfo
 	for _, task := range pendingTasks {
 		if task.Type == tasks.TypeSendEmail {
 			foundTask = task

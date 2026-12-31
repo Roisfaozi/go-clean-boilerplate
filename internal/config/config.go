@@ -22,6 +22,11 @@ const (
 	defaultMySQLMaxConnection            = 25
 	defaultMySQLMaxLifeTimeConnection    = 300
 	defaultRedisAddr                     = "localhost:6379"
+	defaultNATSURL                       = "nats://localhost:4222"
+	defaultNATSName                      = "go-clean-api"
+	defaultNATSConnectTimeout            = "5s"
+	defaultNATSMaxReconnects             = -1
+	defaultNATSReconnectWait             = "2s"
 	defaultJWTAccessDuration             = "15m"
 	defaultJWTRefreshDuration            = "24h"
 	defaultSecurityMaxLoginAttempts      = 5
@@ -75,6 +80,7 @@ type AppConfig struct {
 	Server         ServerConfig         `mapstructure:"server"`
 	Mysql          MySqlConfig          `mapstructure:"mysql"`
 	Redis          RedisConfig          `mapstructure:"redis"`
+	NATS           NATSConfig           `mapstructure:"nats"`
 	JWT            JWTConfig            `mapstructure:"jwt"`
 	Security       SecurityConfig       `mapstructure:"security"`
 	Cookie         CookieConfig         `mapstructure:"cookie"`
@@ -216,6 +222,17 @@ type RedisConfig struct {
 	WriteTimeout time.Duration `mapstructure:"write_timeout"`
 }
 
+type NATSConfig struct {
+	URL            string        `mapstructure:"url"`
+	Name           string        `mapstructure:"name"`
+	Token          string        `mapstructure:"token"`
+	Username       string        `mapstructure:"username"`
+	Password       string        `mapstructure:"password"`
+	ConnectTimeout time.Duration `mapstructure:"connect_timeout"`
+	MaxReconnects  int           `mapstructure:"max_reconnects"`
+	ReconnectWait  time.Duration `mapstructure:"reconnect_wait"`
+}
+
 type CookieConfig struct {
 	Domain   string `mapstructure:"domain"`
 	SameSite string `mapstructure:"same_site" validate:"omitempty,oneof=lax strict none"`
@@ -255,6 +272,9 @@ var envOnlyKeys = []string{
 	"redis.dial_timeout",
 	"redis.read_timeout",
 	"redis.write_timeout",
+	"nats.token",
+	"nats.username",
+	"nats.password",
 }
 
 func NewConfig() (*AppConfig, error) {
@@ -284,6 +304,11 @@ func NewConfig() (*AppConfig, error) {
 	v.SetDefault("mysql.max_connection", defaultMySQLMaxConnection)
 	v.SetDefault("mysql.max_life_time_connection", defaultMySQLMaxLifeTimeConnection)
 	v.SetDefault("redis.addr", defaultRedisAddr)
+	v.SetDefault("nats.url", defaultNATSURL)
+	v.SetDefault("nats.name", defaultNATSName)
+	v.SetDefault("nats.connect_timeout", defaultNATSConnectTimeout)
+	v.SetDefault("nats.max_reconnects", defaultNATSMaxReconnects)
+	v.SetDefault("nats.reconnect_wait", defaultNATSReconnectWait)
 	v.SetDefault("jwt.access_duration", defaultJWTAccessDuration)
 	v.SetDefault("jwt.refresh_duration", defaultJWTRefreshDuration)
 	v.SetDefault("security.max_login_attempts", defaultSecurityMaxLoginAttempts)
@@ -382,6 +407,15 @@ func NewConfig() (*AppConfig, error) {
 	cfg.Redis.Password = v.GetString("redis.password")
 	cfg.Redis.DB = v.GetInt("redis.db")
 	cfg.Redis.PoolSize = v.GetInt("redis.pool_size")
+
+	cfg.NATS.URL = v.GetString("nats.url")
+	cfg.NATS.Name = v.GetString("nats.name")
+	cfg.NATS.Token = v.GetString("nats.token")
+	cfg.NATS.Username = v.GetString("nats.username")
+	cfg.NATS.Password = v.GetString("nats.password")
+	cfg.NATS.ConnectTimeout = v.GetDuration("nats.connect_timeout")
+	cfg.NATS.MaxReconnects = v.GetInt("nats.max_reconnects")
+	cfg.NATS.ReconnectWait = v.GetDuration("nats.reconnect_wait")
 
 	cfg.WebSocket.DistributedEnabled = v.GetBool("websocket.distributed_enabled")
 	cfg.WebSocket.RedisPrefix = v.GetString("websocket.redis_prefix")

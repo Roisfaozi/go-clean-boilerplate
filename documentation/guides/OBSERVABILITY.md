@@ -1,6 +1,6 @@
 # Observability Guide (OpenTelemetry, Jaeger & Prometheus)
 
-This project integrates **OpenTelemetry (OTEL)** and **Prometheus** to provide deep visibility into request lifecycles across different layers: HTTP (`net/http` via `otelhttp` and `HTTPPrometheusMiddleware`), Database (`sqlx` via `otelsql` and `NewDBStatsCollector`), Cache (`redis` via hook metrics), Uploads/Storage (`tus` metrics), Realtime (`NewRealtimeStatsCollector`), and Background Workers (`Asynq`, webhook/email/outbox metrics).
+This project integrates **OpenTelemetry (OTEL)** and **Prometheus** to provide deep visibility into request lifecycles across different layers: HTTP (`net/http` via `otelhttp` and `HTTPPrometheusMiddleware`), Database (`sqlx` via `otelsql` and `NewDBStatsCollector`), Cache (`redis` via hook metrics), Uploads/Storage (`tus` metrics), Realtime (`NewRealtimeStatsCollector`), and Background Workers (`NATS JetStream`, webhook/email/outbox metrics).
 
 ## Architecture
 

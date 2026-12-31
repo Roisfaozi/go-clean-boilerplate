@@ -213,6 +213,8 @@ env-init:
 	app_port="$$((8080 + index))"; \
 	mysql_port="$$((3306 + index))"; \
 	redis_port="$$((6379 + index))"; \
+	nats_port="$$((4222 + index))"; \
+	nats_monitor_port="$$((8222 + index))"; \
 	jaeger_ui_port="$$((16686 + index))"; \
 	otel_port="$$((4317 + index))"; \
 	prom_port="$$((9090 + index))"; \
@@ -243,8 +245,11 @@ env-init:
 	set_kv RUSTFS_PORT "$$rustfs_port"; \
 	set_kv RUSTFS_CONSOLE_PORT "$$rustfs_console_port"; \
 	set_kv REDIS_ADDR "localhost:$$redis_port"; \
+	set_kv NATS_PORT "$$nats_port"; \
+	set_kv NATS_MONITOR_PORT "$$nats_monitor_port"; \
+	set_kv NATS_URL "nats://localhost:$$nats_port"; \
 	echo "Initialized $(ENV_LOCAL_FILE) for $$slug"; \
-	echo "APP_PORT=$$app_port MYSQL_PORT=$$mysql_port REDIS_PORT=$$redis_port"
+	echo "APP_PORT=$$app_port MYSQL_PORT=$$mysql_port REDIS_PORT=$$redis_port NATS_PORT=$$nats_port"
 
 .PHONY: env-sync
 env-sync:

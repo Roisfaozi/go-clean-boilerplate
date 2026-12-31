@@ -35,6 +35,25 @@ services:
       - casbin-network
       - global-network
 
+  nats:
+    image: nats:2.11-alpine
+    container_name: casbin-nats
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    volumes:
+      - casbin_nats:/data
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8222/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - casbin-network
+      - global-network
+
   # Uncomment and configure this if you need a web interface for Redis
   # redis-commander:
   #   image: rediscommander/redis-commander:latest
@@ -58,3 +77,4 @@ networks:
 volumes:
   casbin_db:
   casbin_cache:
+  casbin_nats:

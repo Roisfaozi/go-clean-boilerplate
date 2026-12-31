@@ -33,8 +33,9 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/telemetry"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/tx"
 	ws2 "github.com/Roisfaozi/go-clean-boilerplate/pkg/ws"
-	"github.com/hibiken/asynq"
 	"github.com/jmoiron/sqlx"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
@@ -55,6 +56,7 @@ type Application struct {
 	Server            *http.Server
 	DB                *sqlx.DB
 	Redis             *redis.Client
+	NATS              *nats.Conn
 	Log               *logrus.Logger
 	Enforcer          permission.IEnforcer
 	TaskDistributor   worker.TaskDistributor
@@ -101,16 +103,21 @@ func provideTracerShutdown(cfg *AppConfig, logger *logrus.Logger) TracerShutdown
 	return tracerShutdown
 }
 
-func provideAsynqRedisOpt(cfg *AppConfig) asynq.RedisClientOpt {
-	return asynq.RedisClientOpt{
-		Addr:     cfg.Redis.Addr,
-		Password: cfg.Redis.Password,
-		DB:       cfg.Redis.DB,
+func provideJetStream(nc *nats.Conn) (jetstream.JetStream, error) {
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize jetstream: %w", err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := worker.EnsureTopology(ctx, js); err != nil {
+		return nil, err
+	}
+	return js, nil
 }
 
-func provideTaskDistributor(redisOpt asynq.RedisClientOpt) worker.TaskDistributor {
-	return worker.NewRedisTaskDistributor(redisOpt)
+func provideTaskDistributor(js jetstream.JetStream) worker.TaskDistributor {
+	return worker.NewNATSTaskDistributor(js)
 }
 
 func provideTransactionManager(db *sqlx.DB, log *logrus.Logger) tx.WithTransactionManager {
@@ -286,7 +293,7 @@ func provideWebhookHandler(
 
 func provideTaskProcessor(
 	cfg *AppConfig,
-	redisOpt asynq.RedisClientOpt,
+	js jetstream.JetStream,
 	redisClient *redis.Client,
 	logger *logrus.Logger,
 	cleanupHandler *handlers.CleanupTaskHandler,
@@ -304,8 +311,8 @@ func provideTaskProcessor(
 		},
 	}
 
-	processor := worker.NewRedisTaskProcessor(
-		redisOpt,
+	processor := worker.NewNATSTaskProcessor(
+		js,
 		logger,
 		cleanupHandler,
 		webhookHandler,
@@ -313,20 +320,22 @@ func provideTaskProcessor(
 		auditMod.AuditRepo,
 		workerCfg,
 	)
-	if p, ok := processor.(*worker.RedisTaskProcessor); ok {
-		p.SetRedisClient(redisClient)
-	}
+	processor.SetRedisClient(redisClient)
 	return processor
 }
 
-func provideScheduler(cfg *AppConfig, redisOpt asynq.RedisClientOpt, logger *logrus.Logger) *worker.Scheduler {
+func provideScheduler(cfg *AppConfig, distributor worker.TaskDistributor, logger *logrus.Logger) *worker.Scheduler {
 	if cfg != nil && !cfg.Worker.SchedulerEnabled {
 		if logger != nil {
 			logger.Info("Scheduler disabled via worker.scheduler_enabled=false")
 		}
 		return nil
 	}
-	scheduler := worker.NewScheduler(redisOpt, logger)
+	var enqueuer worker.TaskEnqueuer
+	if e, ok := distributor.(worker.TaskEnqueuer); ok {
+		enqueuer = e
+	}
+	scheduler := worker.NewScheduler(enqueuer, logger)
 	scheduler.RegisterScheduledTasks()
 	return scheduler
 }
@@ -406,6 +415,7 @@ type routerParams struct {
 	SSEManager        *sse.Manager
 	DB                *sqlx.DB
 	Redis             *redis.Client
+	NATS              *nats.Conn
 	TusHandler        *handler.Handler
 	MemoryRateLimiter *middleware.IPRateLimiter
 	Logger            *logrus.Logger
@@ -456,6 +466,7 @@ func provideStdRouter(p routerParams) http.Handler {
 		p.Redis,
 		p.TusHandler,
 		p.Logger,
+		p.NATS,
 	)
 	p.Logger.Info("Stdlib router setup complete.")
 	return stdRouter
@@ -481,6 +492,7 @@ type applicationParams struct {
 	Server            *http.Server
 	DB                *sqlx.DB
 	Redis             *redis.Client
+	NATS              *nats.Conn
 	Log               *logrus.Logger
 	Enforcer          usecase.IEnforcer
 	TaskDistributor   worker.TaskDistributor
@@ -499,6 +511,7 @@ func provideApplication(p applicationParams) *Application {
 		Server:            p.Server,
 		DB:                p.DB,
 		Redis:             p.Redis,
+		NATS:              p.NATS,
 		Log:               p.Log,
 		Enforcer:          p.Enforcer,
 		TaskDistributor:   p.TaskDistributor,
@@ -598,7 +611,15 @@ func (app *Application) Shutdown(ctx context.Context) error {
 	}
 	app.stopSSEManager()
 
-	// 4. Close Redis & SQL connections
+	// 4. Close NATS, Redis & SQL connections
+	if app.NATS != nil {
+		app.logInfo("Draining and closing NATS connection...")
+		if err := app.NATS.Drain(); err != nil {
+			app.logErrorf("Failed to drain NATS connection: %v", err)
+			errs = append(errs, err)
+		}
+		app.NATS.Close()
+	}
 	if app.Redis != nil {
 		app.logInfo("Closing Redis connection...")
 		if err := app.Redis.Close(); err != nil {

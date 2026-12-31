@@ -3,8 +3,6 @@ package tasks
 import (
 	"encoding/json"
 	"fmt"
-
-	"github.com/hibiken/asynq"
 )
 
 const (
@@ -18,7 +16,7 @@ type SendEmailPayload struct {
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
-func NewSendEmailTask(to, subject, body string) (*asynq.Task, error) {
+func NewSendEmailTask(to, subject, body string) (*Task, error) {
 	return NewSendEmailTaskWithPayload(&SendEmailPayload{
 		To:      to,
 		Subject: subject,
@@ -26,7 +24,7 @@ func NewSendEmailTask(to, subject, body string) (*asynq.Task, error) {
 	})
 }
 
-func NewSendEmailTaskWithPayload(payload *SendEmailPayload) (*asynq.Task, error) {
+func NewSendEmailTaskWithPayload(payload *SendEmailPayload) (*Task, error) {
 	if payload == nil {
 		return nil, fmt.Errorf("email payload is nil")
 	}
@@ -34,5 +32,5 @@ func NewSendEmailTaskWithPayload(payload *SendEmailPayload) (*asynq.Task, error)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal email payload: %w", err)
 	}
-	return asynq.NewTask(TypeSendEmail, jsonPayload), nil
+	return NewTask(TypeSendEmail, jsonPayload), nil
 }

@@ -11,8 +11,11 @@ import (
 
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/config"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/permission/usecase"
+	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker"
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/jmoiron/sqlx"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
@@ -25,10 +28,14 @@ import (
 var (
 	mysqlC    *mysql.MySQLContainer
 	redisC    *redisContainer.RedisContainer
+	natsC     testcontainers.Container
 	globalDB  *sqlx.DB
 	globalRDB *redis.Client
+	globalNC  *nats.Conn
+	globalJS  jetstream.JetStream
 	mysqlAddr string
 	redisAddr string
+	natsURL   string
 	initOnce  sync.Once
 )
 
@@ -41,14 +48,42 @@ type TestEnvironment struct {
 	DB        *sqlx.DB
 	SQLXDB    *sqlx.DB
 	Redis     *redis.Client
+	NATS      *nats.Conn
+	JetStream jetstream.JetStream
 	Enforcer  usecase.IEnforcer
 	Logger    *logrus.Logger
 	Ctx       context.Context
 	MySQLAddr string
 	RedisAddr string
+	NATSURL   string
 	S3URL     string
 	S3Bucket  string
 	Closers   []func()
+}
+
+// PurgeWorkerStreams clears active jobs, DLQ records, and unique dedupe keys so each test starts cleanly.
+func (env *TestEnvironment) PurgeWorkerStreams(t *testing.T) {
+	t.Helper()
+	if env == nil || env.JetStream == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	kv, err := worker.EnsureTopology(ctx, env.JetStream)
+	require.NoError(t, err)
+
+	if jobsStream, err := env.JetStream.Stream(ctx, worker.JobsStreamName); err == nil {
+		require.NoError(t, jobsStream.Purge(ctx))
+	}
+	if dlqStream, err := env.JetStream.Stream(ctx, worker.DLQStreamName); err == nil {
+		require.NoError(t, dlqStream.Purge(ctx))
+	}
+	if keys, err := kv.Keys(ctx); err == nil {
+		for _, k := range keys {
+			_ = kv.Purge(ctx, k)
+		}
+	}
 }
 
 func (env *TestEnvironment) StartWorker(processor interface {
@@ -153,6 +188,19 @@ func SetupIntegrationEnvironment(t *testing.T) *TestEnvironment {
 			panic(fmt.Sprintf("Failed to start Redis: %v", err))
 		}
 
+		natsC, err = testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+			ContainerRequest: testcontainers.ContainerRequest{
+				Image:        "nats:2.11-alpine",
+				Cmd:          []string{"-js", "-m", "8222"},
+				ExposedPorts: []string{"4222/tcp", "8222/tcp"},
+				WaitingFor:   wait.ForHTTP("/healthz").WithPort("8222/tcp").WithStartupTimeout(30 * time.Second),
+			},
+			Started: true,
+		})
+		if err != nil {
+			panic(fmt.Sprintf("Failed to start NATS: %v", err))
+		}
+
 		mysqlAddr, err = mysqlC.ConnectionString(ctx)
 		if err != nil {
 			panic(err)
@@ -174,6 +222,27 @@ func SetupIntegrationEnvironment(t *testing.T) *TestEnvironment {
 			DisableIdentity: true, // Suppress maint_notifications handshake error
 		})
 
+		natsHost, err := natsC.Host(ctx)
+		if err != nil {
+			panic(err)
+		}
+		natsPort, err := natsC.MappedPort(ctx, "4222/tcp")
+		if err != nil {
+			panic(err)
+		}
+		natsURL = fmt.Sprintf("nats://%s:%s", natsHost, natsPort.Port())
+		globalNC, err = nats.Connect(natsURL)
+		if err != nil {
+			panic(fmt.Sprintf("Failed to connect to NATS: %v", err))
+		}
+		globalJS, err = jetstream.New(globalNC)
+		if err != nil {
+			panic(fmt.Sprintf("Failed to init JetStream: %v", err))
+		}
+		if _, err := worker.EnsureTopology(ctx, globalJS); err != nil {
+			panic(fmt.Sprintf("Failed to ensure NATS worker topology: %v", err))
+		}
+
 		RunMigrations(nil, globalDB)
 	})
 
@@ -184,6 +253,8 @@ func SetupIntegrationEnvironment(t *testing.T) *TestEnvironment {
 
 	require.NotNil(t, globalDB, "Database should be initialized")
 	require.NotNil(t, globalRDB, "Redis should be initialized")
+	require.NotNil(t, globalNC, "NATS should be initialized")
+	require.NotNil(t, globalJS, "JetStream should be initialized")
 
 	CleanupDatabase(t, globalDB)
 	_ = globalRDB.FlushDB(ctx).Err()
@@ -194,11 +265,14 @@ func SetupIntegrationEnvironment(t *testing.T) *TestEnvironment {
 		DB:        globalDB,
 		SQLXDB:    globalDB,
 		Redis:     globalRDB,
+		NATS:      globalNC,
+		JetStream: globalJS,
 		Enforcer:  enforcer,
 		Logger:    logger,
 		Ctx:       ctx,
 		MySQLAddr: mysqlAddr,
 		RedisAddr: redisAddr,
+		NATSURL:   natsURL,
 	}
 }
 

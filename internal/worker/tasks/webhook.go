@@ -3,8 +3,6 @@ package tasks
 import (
 	"encoding/json"
 	"fmt"
-
-	"github.com/hibiken/asynq"
 )
 
 const (
@@ -20,11 +18,11 @@ type WebhookTriggerPayload struct {
 	EventID   string `json:"event_id,omitempty"`
 }
 
-func NewWebhookTriggerTask(payload WebhookTriggerPayload) (*asynq.Task, error) {
+func NewWebhookTriggerTask(payload WebhookTriggerPayload) (*Task, error) {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal payload: %w", err)
 	}
 
-	return asynq.NewTask(TypeWebhookTrigger, data), nil
+	return NewTask(TypeWebhookTrigger, data), nil
 }

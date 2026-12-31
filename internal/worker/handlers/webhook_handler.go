@@ -19,7 +19,6 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/telemetry"
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 )
@@ -129,7 +128,7 @@ func (h *WebhookHandler) releaseDedupe(ctx context.Context, key string) {
 	h.mu.Unlock()
 }
 
-func (h *WebhookHandler) ProcessTaskWebhookTrigger(ctx context.Context, t *asynq.Task) error {
+func (h *WebhookHandler) ProcessTaskWebhookTrigger(ctx context.Context, t *tasks.Task) error {
 	var payload tasks.WebhookTriggerPayload
 	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
 		return fmt.Errorf("unmarshal payload: %w", err)

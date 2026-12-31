@@ -11,7 +11,6 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/handlers"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
 	"github.com/alicebob/miniredis/v2"
-	"github.com/hibiken/asynq"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -41,7 +40,7 @@ func TestEmailTaskHandler_ProcessTaskSendEmail(t *testing.T) {
 			Body:    "Body",
 		}
 		jsonPayload, _ := json.Marshal(payload)
-		task := asynq.NewTask(tasks.TypeSendEmail, jsonPayload)
+		task := tasks.NewTask(tasks.TypeSendEmail, jsonPayload)
 
 		err := handler.ProcessTaskSendEmail(context.Background(), task)
 		// SMTP will fail without a real server, but payload processing works
@@ -51,7 +50,7 @@ func TestEmailTaskHandler_ProcessTaskSendEmail(t *testing.T) {
 	})
 
 	t.Run("Unmarshal Error", func(t *testing.T) {
-		task := asynq.NewTask(tasks.TypeSendEmail, []byte("invalid json"))
+		task := tasks.NewTask(tasks.TypeSendEmail, []byte("invalid json"))
 
 		err := handler.ProcessTaskSendEmail(context.Background(), task)
 		assert.Error(t, err)

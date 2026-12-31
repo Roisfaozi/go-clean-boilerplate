@@ -11,7 +11,6 @@ import (
 	userRepo "github.com/Roisfaozi/go-clean-boilerplate/internal/modules/user/repository"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
 	"github.com/Roisfaozi/go-clean-boilerplate/pkg/telemetry"
-	"github.com/hibiken/asynq"
 	"github.com/sirupsen/logrus"
 )
 
@@ -37,7 +36,7 @@ func NewCleanupTaskHandler(
 }
 
 // ProcessCleanupExpiredTokens deletes expired password reset tokens
-func (h *CleanupTaskHandler) ProcessCleanupExpiredTokens(ctx context.Context, task *asynq.Task) error {
+func (h *CleanupTaskHandler) ProcessCleanupExpiredTokens(ctx context.Context, task *tasks.Task) error {
 	h.log.Info("Starting cleanup of expired reset tokens")
 	if err := h.authRepo.DeleteExpiredResetTokens(ctx); err != nil {
 		telemetry.CleanupTasksTotal.WithLabelValues(cleanupTaskLabelExpiredTokens, cleanupTaskStatusFailed).Inc()
@@ -50,7 +49,7 @@ func (h *CleanupTaskHandler) ProcessCleanupExpiredTokens(ctx context.Context, ta
 }
 
 // ProcessCleanupSoftDeletedEntities permanently deletes users soft-deleted longer than retention period
-func (h *CleanupTaskHandler) ProcessCleanupSoftDeletedEntities(ctx context.Context, task *asynq.Task) error {
+func (h *CleanupTaskHandler) ProcessCleanupSoftDeletedEntities(ctx context.Context, task *tasks.Task) error {
 	var payload tasks.CleanupSoftDeletedEntitiesPayload
 	if err := json.Unmarshal(task.Payload(), &payload); err != nil {
 		return fmt.Errorf("failed to unmarshal cleanup payload: %w", err)
@@ -70,7 +69,7 @@ func (h *CleanupTaskHandler) ProcessCleanupSoftDeletedEntities(ctx context.Conte
 }
 
 // ProcessPruneAuditLogs deletes audit logs older than retention period
-func (h *CleanupTaskHandler) ProcessPruneAuditLogs(ctx context.Context, task *asynq.Task) error {
+func (h *CleanupTaskHandler) ProcessPruneAuditLogs(ctx context.Context, task *tasks.Task) error {
 	var payload tasks.PruneAuditLogsPayload
 	if err := json.Unmarshal(task.Payload(), &payload); err != nil {
 		return fmt.Errorf("failed to unmarshal prune logs payload: %w", err)

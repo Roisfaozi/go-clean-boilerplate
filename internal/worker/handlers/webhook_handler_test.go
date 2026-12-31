@@ -14,7 +14,6 @@ import (
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/modules/webhook/test/mocks"
 	"github.com/Roisfaozi/go-clean-boilerplate/internal/worker/tasks"
 	"github.com/alicebob/miniredis/v2"
-	"github.com/hibiken/asynq"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -45,7 +44,7 @@ func TestWebhookHandler_ProcessTaskWebhookTrigger(t *testing.T) {
 		Payload:   `{"id":"user-1"}`,
 	}
 	payloadBytes, _ := json.Marshal(payload)
-	task := asynq.NewTask(tasks.TypeWebhookTrigger, payloadBytes)
+	task := tasks.NewTask(tasks.TypeWebhookTrigger, payloadBytes)
 
 	repo.On("CreateLog", mock.Anything, mock.Anything).Return(nil)
 
@@ -72,7 +71,7 @@ func TestWebhookHandler_ProcessTaskWebhookTrigger_FailureLogPersistence(t *testi
 			Payload:   `{"id":"user-1"}`,
 		}
 		payloadBytes, _ := json.Marshal(payload)
-		task := asynq.NewTask(tasks.TypeWebhookTrigger, payloadBytes)
+		task := tasks.NewTask(tasks.TypeWebhookTrigger, payloadBytes)
 
 		repo.On("CreateLog", mock.Anything, mock.MatchedBy(func(logEntry interface{}) bool {
 			entry, ok := logEntry.(*entity.WebhookLog)
@@ -106,7 +105,7 @@ func TestWebhookHandler_ProcessTaskWebhookTrigger_FailureLogPersistence(t *testi
 			Payload:   `{"id":"user-1"}`,
 		}
 		payloadBytes, _ := json.Marshal(payload)
-		task := asynq.NewTask(tasks.TypeWebhookTrigger, payloadBytes)
+		task := tasks.NewTask(tasks.TypeWebhookTrigger, payloadBytes)
 
 		repo.On("CreateLog", mock.Anything, mock.MatchedBy(func(logEntry interface{}) bool {
 			entry, ok := logEntry.(*entity.WebhookLog)
