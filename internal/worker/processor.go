@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"sync"
 	"time"
@@ -269,7 +270,11 @@ func (p *NATSTaskProcessor) handleMessage(defaultQueue string, msg jetstream.Msg
 
 	attempt := 1
 	if meta, err := msg.Metadata(); err == nil && meta != nil && meta.NumDelivered > 0 {
-		attempt = int(meta.NumDelivered)
+		if meta.NumDelivered > math.MaxInt {
+			attempt = math.MaxInt
+		} else {
+			attempt = int(meta.NumDelivered)
+		}
 	}
 
 	if !exists {
